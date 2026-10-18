@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import {
   createTranscriptCache,
   transcriptCursor,
@@ -6,11 +6,14 @@ import {
   type TranscriptMutation,
 } from "../../../app/src/context/global-sync/transcript-cache"
 import { createTranscriptAuthority } from "./transcript-cache"
-import { createOpencodeClient } from "@opencode-ai/sdk/v2/client"
+import { createOpencodeClient, type Part } from "@opencode-ai/sdk/v2/client"
 import { createRoot } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createDirSyncContext } from "../../../app/src/context/directory-sync"
 import type { State } from "../../../app/src/context/global-sync/types"
+import { clearSessionPrefetchDirectory } from "../../../app/src/context/global-sync/session-prefetch"
+import { applyDirectoryEvent } from "../../../app/src/context/global-sync/event-reducer"
+import type { TranscriptChanges } from "../../../app/src/utils/transcript-feed"
 
 const entry = (directory: string, text = "body"): TranscriptEntry => ({
   directory,
@@ -28,8 +31,25 @@ const entry = (directory: string, text = "body"): TranscriptEntry => ({
   ],
   part: [{ id: "m", part: [{ id: "p", sessionID: "s", messageID: "m", type: "text", text }] }],
 })
-const setup = (budget?: number, limit?: number) => {
-  const data = new Map<string, string>()
+const feedEntry = (): TranscriptEntry => {
+  const base = entry("/work")
+  const session = Array.from({ length: 40 }, (_, index) => ({ ...base.session[0], id: `m${index}`, time: { created: index } }))
+  return {
+    ...base,
+    session,
+    part: session.map((message) => ({ id: message.id, part: [{ ...base.part[0].part[0], messageID: message.id }] })),
+    syncCursor: "feed-40",
+    syncGeneration: "generation-1",
+    feed: {
+      version: 20,
+      after: { id: "m39", created: 39 },
+      versions: [{ messageID: "m39", partID: "p", seq: 40, full: 40 }],
+      snapshot: session.slice(20).map((message) => message.id),
+      session: { id: "s", directory: "/work", projectID: "fixture", slug: "fixture", title: "Feed", version: "1", time: { created: 0, updated: 40 } },
+    },
+  }
+}
+const setup = (budget?: number, limit?: number, data = new Map<string, string>()) => {
   const authority = createTranscriptAuthority(
     {
       get: (scope) => data.get(scope),
@@ -58,7 +78,473 @@ const setup = (budget?: number, limit?: number) => {
   return { data, authority, storage }
 }
 
+describe("desktop authority feed integration", () => {
+  const directory = "/work"
+  const sessionID = "s"
+  const generation = "generation-1"
+  const scope = `tunnel.v1.${"a".repeat(64)}`
+  const headers = { "x-opencode-transcript-feed": "1" }
+  const message = (index: number) => ({ ...entry(directory).session[0], id: `m${index}`, time: { created: index } })
+  const text = (index: number, body = "fixture"): Part => ({
+    id: `p${index}`, sessionID, messageID: message(index).id, type: "text", text: body,
+  })
+  const items = (start = 280, end = 300) => Array.from({ length: end - start }, (_, index) => ({
+    info: message(start + index), parts: [text(start + index)],
+  }))
+  const snapshot = (cursor = "original") => ({
+    generation, session: feedEntry().feed!.session, status: { type: "idle" },
+    items: items(), cursor, version: 10, next: transcriptCursor(message(280)),
+  })
+  const delta = (cursor: string, changes: TranscriptChanges["changes"]) => ({
+    generation, cursor, highwater: "highwater", more: false, changes, status: { type: "idle" },
+  })
+  const stampDelta = (seq: number) => ({
+    type: "message.part.delta" as const,
+    properties: {
+      sessionID, messageID: message(299).id, partID: text(299).id,
+      field: "text", delta: "!", transcript: { generation, seq },
+    },
+  })
+  const host = typeof window === "undefined" ? undefined : window as Window & { __HAOLAB_MOBILE__?: boolean }
+  let previous: boolean | undefined
+  beforeEach(() => {
+    previous = host?.__HAOLAB_MOBILE__
+    if (host) host.__HAOLAB_MOBILE__ = false
+    clearSessionPrefetchDirectory(directory)
+  })
+  afterEach(() => {
+    if (host) host.__HAOLAB_MOBILE__ = previous
+    clearSessionPrefetchDirectory(directory)
+  })
+
+  function fixture(cache: ReturnType<typeof createTranscriptCache>, fetcher: (request: Request) => Promise<Response>) {
+    clearSessionPrefetchDirectory(directory)
+    const requests: Request[] = []
+    const client = createOpencodeClient({
+      baseUrl: "http://feed.test", directory, throwOnError: true,
+      fetch: Object.assign(async (input: RequestInfo | URL) => {
+        const request = input instanceof Request ? input : new Request(input)
+        requests.push(request)
+        return fetcher(request)
+      }, { preconnect: fetch.preconnect }),
+    })
+    return createRoot((dispose) => {
+      const [store, setStore] = createStore({
+        session: [], message: {}, part: {}, part_text_accum_delta: {}, session_status: {},
+        path: { directory }, status: "complete",
+      } as unknown as State)
+      const context = createDirSyncContext(client, directory, {
+        child: () => [store, setStore], transcript: cache,
+        todo: { set() {} }, data: { project: [], session_todo: {} },
+      })
+      return {
+        context, store, requests, dispose,
+        event(event: Parameters<typeof applyDirectoryEvent>[0]["event"]) {
+          if (cache.event(directory, event) === false) return
+          applyDirectoryEvent({ event, directory, store, setStore, push() {}, setSessionTodo() {}, loadLsp() {} })
+        },
+      }
+    })
+  }
+
+  test("main authority persists the full feed base, history cursor and stamped SSE across reopen", async () => {
+    const data = new Map<string, string>()
+    const opened: { cache: ReturnType<typeof createTranscriptCache>; view: ReturnType<typeof fixture> }[] = []
+    const open = (fetcher: (request: Request) => Promise<Response>) => {
+      // Recreate main authority as well as renderer state against the same persisted disk.
+      const cache = createTranscriptCache(setup(undefined, undefined, data).storage(1, true), scope)
+      const result = { cache, view: fixture(cache, fetcher) }
+      opened.push(result)
+      return result
+    }
+    const persisted = () => JSON.parse(data.get(scope)!).entries[0] as TranscriptEntry
+    const initial = snapshot("authority-base")
+    initial.items[0].parts.push({
+      id: "large_unchanged_tool", sessionID, messageID: message(280).id,
+      type: "tool", tool: "bash", callID: "authority_fixture",
+      state: {
+        status: "completed", input: {}, output: "x".repeat(100_000), title: "Fixture",
+        metadata: {}, time: { start: 1, end: 2 },
+      },
+    })
+    try {
+      const first = open(async (request) => {
+        const url = new URL(request.url)
+        if (url.pathname.endsWith("/transcript/snapshot")) return Response.json(initial, { headers })
+        expect(url.pathname).toEndWith("/message")
+        const before = url.searchParams.get("before")
+        expect([transcriptCursor(message(280)), transcriptCursor(message(260))]).toContain(before ?? "")
+        const end = before === transcriptCursor(message(280)) ? 280 : 260
+        return Response.json(items(end - 20, end), {
+          headers: { "x-next-cursor": transcriptCursor(message(end - 20)) },
+        })
+      })
+      await first.view.context.session.sync(sessionID, { force: true })
+      expect(first.view.requests).toHaveLength(1)
+      await first.view.context.session.history.loadMore(sessionID)
+      await first.view.context.session.history.loadMore(sessionID)
+      expect([...new Set(first.view.requests.slice(1).map((request) => new URL(request.url).searchParams.get("before")))])
+        .toEqual([transcriptCursor(message(280)), transcriptCursor(message(260))])
+      await first.cache.flush()
+      expect(persisted()).toMatchObject({
+        cursor: transcriptCursor(message(240)), syncCursor: "authority-base", syncGeneration: generation,
+      })
+      expect(persisted().session).toHaveLength(60)
+      first.view.dispose()
+      first.cache.dispose()
+
+      const second = open(async (request) => {
+        expect(new URL(request.url).pathname).toEndWith("/transcript/changes")
+        expect(new URL(request.url).searchParams.get("cursor")).toBe("authority-base")
+        return Response.json(delta("authority-edited", [
+          { seq: 11, type: "part.upsert", info: message(299), part: text(299, "ab") },
+        ]), { headers })
+      })
+      await second.view.context.session.sync(sessionID, { force: true })
+      expect(second.view.requests).toHaveLength(1)
+      expect(second.cache.feedEntry(directory, sessionID)?.session).toHaveLength(60)
+      expect(second.cache.feedEntry(directory, sessionID)?.part.find((group) => group.id === message(280).id)?.part)
+        .toContainEqual(initial.items[0].parts[1])
+      second.view.event(stampDelta(12))
+      await second.cache.flush()
+      expect(persisted()).toMatchObject({ syncCursor: "authority-edited", syncGeneration: generation })
+      expect(persisted().feed?.versions).toContainEqual({
+        messageID: message(299).id, partID: text(299).id, seq: 12, full: 11,
+      })
+      expect(persisted().part.find((group) => group.id === message(299).id)?.part[0]).toMatchObject({ text: "ab!" })
+      second.view.dispose()
+      second.cache.dispose()
+
+      const third = open(async (request) => {
+        expect(new URL(request.url).pathname).toEndWith("/transcript/changes")
+        expect(new URL(request.url).searchParams.get("cursor")).toBe("authority-edited")
+        return Response.json(delta("authority-repaired", [
+          { seq: 12, type: "part.upsert", info: message(299), part: text(299, "ab!") },
+        ]), { headers })
+      })
+      await third.view.context.session.sync(sessionID, { force: true })
+      third.view.event(stampDelta(12))
+      expect(third.view.store.part[message(299).id]?.[0]).toMatchObject({ text: "ab!" })
+      await third.cache.flush()
+      expect(persisted()).toMatchObject({ cursor: transcriptCursor(message(240)), syncCursor: "authority-repaired" })
+      expect(persisted().session).toHaveLength(60)
+      expect(persisted().part.find((group) => group.id === message(280).id)?.part).toContainEqual(initial.items[0].parts[1])
+      third.view.event({
+        type: "message.part.delta",
+        properties: { sessionID, messageID: message(299).id, partID: text(299).id, field: "text", delta: "?" },
+      })
+      await third.cache.flush()
+      expect(persisted().syncCursor).toBeUndefined()
+      expect(persisted().syncGeneration).toBe(generation)
+      expect(persisted().part.find((group) => group.id === message(299).id)?.part[0]).toMatchObject({ text: "ab!?" })
+      expect(third.view.requests).toHaveLength(1)
+    } finally {
+      opened.forEach(({ cache, view }) => { view.dispose(); cache.dispose() })
+    }
+  })
+
+  test("a granted history merge cannot authorize stale whole-feed SSE or reset writes", async () => {
+    const source = setup()
+    const current = createTranscriptCache(source.storage(1, true), scope)
+    const stale = createTranscriptCache(source.storage(2, true), scope)
+    const writer = fixture(current, async (request) => Response.json(
+      new URL(request.url).pathname.endsWith("/snapshot") ? snapshot() : delta("canonical-new", [
+        { seq: 11, type: "part.upsert", info: message(299), part: text(299, "canonical-new") },
+      ]), { headers },
+    ))
+    const entered = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Response>()
+    const reader = fixture(stale, async (request) => {
+      expect(new URL(request.url).pathname).toEndWith("/transcript/snapshot")
+      entered.resolve()
+      return response.promise
+    })
+    const saved = () => JSON.parse(source.data.get(scope)!).entries[0] as TranscriptEntry
+    try {
+      await writer.context.session.sync(sessionID, { force: true })
+      await current.flush()
+      await stale.ensureSelected(directory, sessionID)
+      await writer.context.session.sync(sessionID, { force: true })
+      await current.flush()
+      const fresh = await stale.beginFetch(directory, sessionID)
+      const history = items(260, 280)
+      stale.write(directory, sessionID, {
+        session: history.map((item) => item.info), part: history.map((item) => ({ id: item.info.id, part: item.parts })),
+        cursor: transcriptCursor(message(260)), complete: false,
+      }, { fresh, before: transcriptCursor(message(280)), range: { before: message(280) } })
+      await stale.flush()
+      expect(saved().session).toHaveLength(40)
+      expect(saved().part.find((group) => group.id === "m299")?.part[0]).toMatchObject({ text: "canonical-new" })
+      stale.event(directory, {
+        type: "message.part.delta", properties: {
+          sessionID, messageID: "m298", partID: "p298", field: "text", delta: "!", transcript: { generation, seq: 12 },
+        },
+      })
+      await stale.flush()
+      expect(saved().part.find((group) => group.id === "m299")?.part[0]).toMatchObject({ text: "canonical-new" })
+      stale.resetFeed(directory, sessionID)
+      await stale.flush()
+      expect(saved().session).toHaveLength(40)
+      expect(saved().part.find((group) => group.id === "m299")?.part[0]).toMatchObject({ text: "canonical-new" })
+      let revalidate = false
+      await stale.beginFetch(directory, sessionID, () => { revalidate = true }, true)
+      expect(revalidate).toBe(true)
+      const pending = reader.context.session.sync(sessionID, { force: true })
+      await entered.promise
+      await stale.flush()
+      expect(saved().part.find((group) => group.id === "m299")?.part[0]).toMatchObject({ text: "canonical-new" })
+      const refreshed = snapshot("refreshed")
+      refreshed.version = 12
+      refreshed.items.at(-1)!.parts = [text(299, "canonical-new")]
+      response.resolve(Response.json(refreshed, { headers }))
+      await pending
+      await stale.flush()
+      reader.event(stampDelta(13))
+      await stale.flush()
+      expect(saved().part.find((group) => group.id === "m299")?.part[0]).toMatchObject({ text: "canonical-new!" })
+      expect(saved().syncCursor).toBe("refreshed")
+      revalidate = false
+      await stale.beginFetch(directory, sessionID, () => { revalidate = true }, true)
+      expect(revalidate).toBe(false)
+    } finally {
+      response.resolve(Response.json(snapshot(), { headers }))
+      writer.dispose()
+      reader.dispose()
+      current.dispose()
+      stale.dispose()
+    }
+  })
+
+  test("pre-request grants retain unflushed more checkpoints and pending SSE without resetting history", async () => {
+    const source = setup()
+    const cache = createTranscriptCache(source.storage(1, true), scope)
+    const cursors: string[] = []
+    // Opt into the feed's pre-request contract independently of the directory caller's default.
+    const view = fixture({ ...cache, beginFetch: (directory, sessionID, onRevalidate) =>
+      cache.beginFetch(directory, sessionID, onRevalidate, true) }, async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname.endsWith("/snapshot")) {
+        expect(view.requests).toHaveLength(1)
+        return Response.json(snapshot(), { headers })
+      }
+      if (url.pathname.endsWith("/message")) return Response.json(items(260, 280), {
+        headers: { "x-next-cursor": transcriptCursor(message(260)) },
+      })
+      expect(url.pathname).toEndWith("/transcript/changes")
+      const cursor = url.searchParams.get("cursor")!
+      cursors.push(cursor)
+      if (cursor === "original") return Response.json({ ...delta("prefix", [
+        { seq: 11, type: "part.upsert", info: message(299), part: text(299, "a") },
+      ]), more: true }, { headers })
+      if (cursor === "prefix") {
+        expect((JSON.parse(source.data.get(scope)!).entries[0] as TranscriptEntry).syncCursor).toBe("prefix")
+        return Response.json(delta("completed", [
+          { seq: 12, type: "part.upsert", info: message(299), part: text(299, "ab") },
+        ]), { headers })
+      }
+      expect(cursor).toBe("completed")
+      return Response.json(delta("after-sse", [
+        { seq: 13, type: "part.upsert", info: message(299), part: text(299, "ab!") },
+      ]), { headers })
+    })
+    try {
+      await view.context.session.sync(sessionID, { force: true })
+      await view.context.session.history.loadMore(sessionID)
+      await cache.flush()
+      await view.context.session.sync(sessionID, { force: true })
+      expect(cursors).toEqual(["original", "prefix"])
+      expect(cache.feedEntry(directory, sessionID)?.session).toHaveLength(40)
+      expect(cache.feedEntry(directory, sessionID)?.syncCursor).toBe("completed")
+      view.event(stampDelta(13))
+      await view.context.session.sync(sessionID, { force: true })
+      expect(cursors).toEqual(["original", "prefix", "completed"])
+      await cache.flush()
+      const saved = JSON.parse(source.data.get(scope)!).entries[0] as TranscriptEntry
+      expect(saved.session).toHaveLength(40)
+      expect(saved.cursor).toBe(transcriptCursor(message(260)))
+      expect(saved.syncCursor).toBe("after-sse")
+      expect(saved.part.find((group) => group.id === "m299")?.part[0]).toMatchObject({ text: "ab!" })
+    } finally {
+      view.dispose()
+      cache.dispose()
+    }
+  })
+
+  test("a stale desktop owner acquires before feed and snapshots without overwriting an unseen canonical edit", async () => {
+    const source = setup()
+    const current = createTranscriptCache(source.storage(1, true), scope)
+    const grants: (boolean | undefined)[] = []
+    const storage = source.storage(2, true)
+    const stale = createTranscriptCache({
+      ...storage,
+      transcriptAcquire: async (...args) => {
+        const grant = await storage.transcriptAcquire(...args)
+        grants.push(grant?.revalidate)
+        return grant
+      },
+    }, scope)
+    const writer = fixture(current, async (request) => Response.json(
+      new URL(request.url).pathname.endsWith("/snapshot") ? snapshot() : delta("canonical-newer", [
+        { seq: 11, type: "part.upsert", info: message(280), part: text(280, "unseen canonical edit") },
+      ]), { headers },
+    ))
+    const entered = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Response>()
+    const reader = fixture(stale, async () => {
+      entered.resolve()
+      return response.promise
+    })
+    try {
+      await writer.context.session.sync(sessionID, { force: true })
+      await current.flush()
+      await stale.ensureSelected(directory, sessionID)
+      expect(stale.feedEntry(directory, sessionID)?.syncCursor).toBe("original")
+      await writer.context.session.sync(sessionID, { force: true })
+      await current.flush()
+      const pending = reader.context.session.sync(sessionID, { force: true })
+      await entered.promise
+      expect(grants.at(-1)).toBe(true)
+      expect(reader.requests).toHaveLength(1)
+      expect(new URL(reader.requests[0].url).pathname).toEndWith("/transcript/snapshot")
+      expect(new URL(reader.requests[0].url).searchParams.has("cursor")).toBe(false)
+      await stale.flush()
+      const canonical = JSON.parse(source.data.get(scope)!).entries[0] as TranscriptEntry
+      expect(canonical.syncCursor).toBe("canonical-newer")
+      expect(canonical.part.find((group) => group.id === message(280).id)?.part[0])
+        .toMatchObject({ text: "unseen canonical edit" })
+      const refreshed = snapshot("fresh-snapshot")
+      refreshed.version = 11
+      refreshed.items[0].parts = [text(280, "unseen canonical edit")]
+      response.resolve(Response.json(refreshed, { headers }))
+      await pending
+      await stale.flush()
+      expect(stale.feedEntry(directory, sessionID)?.syncCursor).toBe("fresh-snapshot")
+      expect(reader.store.part[message(280).id]?.[0]).toMatchObject({ text: "unseen canonical edit" })
+      expect((JSON.parse(source.data.get(scope)!).entries[0] as TranscriptEntry).syncCursor).toBe("fresh-snapshot")
+    } finally {
+      response.resolve(Response.json(snapshot(), { headers }))
+      writer.dispose()
+      reader.dispose()
+      current.dispose()
+      stale.dispose()
+    }
+  })
+})
+
 describe("main transcript authority", () => {
+  test("the authority adapter restores the whole feed base after restart and persists resumed changes", async () => {
+    const source = setup()
+    const scope = `tunnel.v1.${"a".repeat(64)}`
+    const opened = source.authority.open(scope, 1)
+    const fresh = source.authority.acquire(scope, 1, opened.owner, "/work", "s")!
+    source.authority.mutate(scope, 1, opened.owner, [{ type: "write", entry: feedEntry(), fresh: fresh.token }])
+    expect(JSON.parse(source.data.get(scope)!).entries).toEqual([feedEntry()])
+    const restarted = setup(undefined, undefined, source.data)
+    const cache = createTranscriptCache(restarted.storage(2, true), scope)
+    await cache.ensureSelected("/work", "s")
+    expect(cache.feedEntry("/work", "s")).toEqual(feedEntry())
+    const grant = await cache.beginFetch("/work", "s")
+    const token = { ...cache.beginFeed("/work", "s"), fresh: grant }
+    expect(token.cursor).toBe("feed-40")
+    const base = feedEntry()
+    expect(cache.applyFeed("/work", "s", token, {
+      cursor: "feed-41", generation: "generation-1",
+      changes: [{ type: "part.upsert", seq: 41, info: base.session[0], part: { ...base.part[0].part[0], type: "text", text: "resumed historical edit" } }],
+    })?.checkpointed).toBe(true)
+    await cache.flush()
+    const saved: TranscriptEntry = JSON.parse(source.data.get(scope)!).entries[0]
+    expect(saved.session).toHaveLength(40)
+    expect(saved.syncCursor).toBe("feed-41")
+    expect(saved.part[0].part[0]).toMatchObject({ text: "resumed historical edit" })
+    const again = setup(undefined, undefined, source.data)
+    const restored = createTranscriptCache(again.storage(3, true), scope)
+    await restored.ensureSelected("/work", "s")
+    expect(restored.feedEntry("/work", "s")).toEqual(saved)
+    const owner = again.authority.open(scope, 4).owner
+    const selected = again.authority.readPage(scope, 4, owner, "/work", "s")!
+    selected.session.splice(0)
+    expect(again.authority.readPage(scope, 4, owner, "/work", "s")?.session).toHaveLength(40)
+    const history = again.authority.readPage(scope, 4, owner, "/work", "s", transcriptCursor(base.session[20]))!
+    expect(history.session).toHaveLength(20)
+    expect(history.syncCursor).toBeUndefined()
+    expect(history.feed).toBeUndefined()
+    cache.dispose()
+    restored.dispose()
+  })
+
+  test("feed writes retain owner revisions and cannot cross deletion but a new grant restores them", () => {
+    const source = setup()
+    const a = source.authority.open("tunnel.v1", 1).owner
+    const b = source.authority.open("tunnel.v1", 2).owner
+    source.authority.mutate("tunnel.v1", 1, a, [{ type: "write", entry: feedEntry() }])
+    source.authority.mutate("tunnel.v1", 2, b, [{ type: "write", entry: { ...feedEntry(), syncCursor: "stale" } }])
+    expect(JSON.parse(source.data.get("tunnel.v1")!).entries[0].syncCursor).toBe("feed-40")
+    const pending = source.authority.acquire("tunnel.v1", 1, a, "/work", "s")!
+    source.authority.mutate("tunnel.v1", 2, b, [{ type: "remove", directory: "/work", sessionID: "s" }])
+    source.authority.mutate("tunnel.v1", 1, a, [{ type: "write", entry: feedEntry(), fresh: pending.token }])
+    expect(JSON.parse(source.data.get("tunnel.v1")!).entries).toEqual([])
+    const fresh = source.authority.acquire("tunnel.v1", 1, a, "/work", "s")!
+    expect(fresh.revalidate).toBe(true)
+    source.authority.mutate("tunnel.v1", 1, a, [{ type: "write", entry: feedEntry(), fresh: fresh.token }])
+    expect(JSON.parse(source.data.get("tunnel.v1")!).entries).toEqual([feedEntry()])
+    source.authority.mutate("tunnel.v1", 2, b, [{ type: "write", entry: { ...feedEntry(), syncCursor: "still-stale" } }])
+    expect(JSON.parse(source.data.get("tunnel.v1")!).entries).toEqual([feedEntry()])
+  })
+
+  for (const type of ["event", "removeMessage"] as const)
+    test(`legacy ${type} invalidates feed bookkeeping while retaining generation identity`, () => {
+      const source = setup()
+      source.data.set("tunnel.v1", JSON.stringify({ version: 1, entries: [feedEntry()] }))
+      const owner = source.authority.open("tunnel.v1", 1).owner
+      source.authority.mutate("tunnel.v1", 1, owner, [type === "event" ? {
+        type, directory: "/work", sessionID: "s",
+        event: { type: "message.part.delta", messageID: "m39", partID: "p", delta: "!" },
+      } : { type, directory: "/work", sessionID: "s", messageID: "m0" }])
+      const saved: TranscriptEntry = JSON.parse(source.data.get("tunnel.v1")!).entries[0]
+      expect(saved.syncCursor).toBeUndefined()
+      expect(saved.feed).toBeUndefined()
+      expect(saved.syncGeneration).toBe("generation-1")
+      expect(saved.session).toHaveLength(type === "event" ? 40 : 39)
+      if (type === "event") expect(saved.part.at(-1)?.part[0]).toMatchObject({ text: "body!" })
+      expect(source.authority.readPage("tunnel.v1", 1, owner, "/work", "s")).toEqual(saved)
+    })
+
+  for (const mismatch of ["none", "partial", "body"] as const)
+    test(`range merges check ${mismatch} mismatch before retaining feed checkpoints`, () => {
+      const source = setup()
+      const base = feedEntry()
+      source.data.set("tunnel.v1", JSON.stringify({ version: 1, entries: [base] }))
+      const owner = source.authority.open("tunnel.v1", 1).owner
+      const page = { session: base.session.slice(20), part: base.part.slice(20), cursor: transcriptCursor(base.session[20]), complete: false }
+      const submitted = mismatch === "partial" ? { ...base, ...page } : mismatch === "body" ? {
+        ...base, part: base.part.map((group, index) => index ? group : { ...group, part: [{ ...group.part[0], type: "text" as const, text: "unmerged historical edit" }] }),
+      } : base
+      source.authority.mutate("tunnel.v1", 1, owner, [{ type: "write", entry: submitted, page, range: {} }])
+      const saved: TranscriptEntry = JSON.parse(source.data.get("tunnel.v1")!).entries[0]
+      expect(saved.session).toHaveLength(40)
+      expect(saved.syncGeneration).toBe("generation-1")
+      expect(saved.syncCursor).toBe(mismatch === "none" ? "feed-40" : undefined)
+      expect(saved.feed).toEqual(mismatch === "none" ? base.feed : undefined)
+      expect(source.authority.acquire("tunnel.v1", 1, owner, "/work", "s")?.revalidate).toBe(mismatch !== "none")
+      // Reading the canonical base or committing another matching range does not certify renderer state.
+      source.authority.readPage("tunnel.v1", 1, owner, "/work", "s")
+      const fresh = source.authority.acquire("tunnel.v1", 1, owner, "/work", "s")!
+      source.authority.mutate("tunnel.v1", 1, owner, [{ type: "write", entry: saved, page, range: {}, fresh: fresh.token }])
+      expect(source.authority.acquire("tunnel.v1", 1, owner, "/work", "s")?.revalidate).toBe(mismatch !== "none")
+    })
+
+  test("malformed feed metadata is rejected without changing the canonical checkpoint", () => {
+    const source = setup()
+    source.data.set("tunnel.v1", JSON.stringify({ version: 1, entries: [feedEntry()] }))
+    const owner = source.authority.open("tunnel.v1", 1).owner
+    for (const invalid of [
+      { ...feedEntry(), syncGeneration: "" },
+      { ...feedEntry(), feed: undefined },
+      { ...feedEntry(), feed: { ...feedEntry().feed, versions: [{ messageID: "m", seq: -1 }] } },
+    ]) source.authority.mutate("tunnel.v1", 1, owner, [{ type: "write", entry: invalid }])
+    expect(JSON.parse(source.data.get("tunnel.v1")!).entries).toEqual([feedEntry()])
+  })
+
   test("a held same-session touch cannot grant a pre-deletion parallel HTTP body after another wrapper deletes", async () => {
     const source = setup()
     source.data.set("sidecar.v1", JSON.stringify({ version: 1, entries: [entry("/work")] }))

@@ -440,7 +440,7 @@ export const createDirSyncContext = (
         const message = cached.length ? merge(cached, next.session) : next.session
         const preserved = input.mode === "refresh" && cached.length > 0 &&
           (!globalSync.transcript?.enabled || !page.cursor || globalSync.transcript.available(input.directory, input.sessionID, page.cursor)) ||
-          mobile && input.mode === "prepend" && input.preservePagination
+          input.mode === "prepend" && input.preservePagination
         const cursor = preserved ? meta.cursor[key] : next.cursor
         const complete = preserved ? meta.complete[key] : next.complete
         batch(() => {
@@ -493,7 +493,7 @@ export const createDirSyncContext = (
     if (!applied && !local && captured === version() && tracked(input.directory, input.sessionID) &&
       !globalSync.transcript?.deleted(input.directory, input.sessionID) &&
       (eventRevision !== globalSync.transcript?.revision(input.directory, input.sessionID) ||
-        mobile && (sessionRevision !== globalSync.transcript?.sessionRevision(input.directory, input.sessionID) ||
+        (mobile || globalSync.transcript?.remote) && (sessionRevision !== globalSync.transcript?.sessionRevision(input.directory, input.sessionID) ||
           tailRevision !== globalSync.transcript?.tailRevision(input.directory, input.sessionID) ||
           rangeRevision !== globalSync.transcript?.rangeRevision(input.directory, input.sessionID))) && (input.attempt ?? 0) < 2) {
       await loadMessages({ ...input, attempt: (input.attempt ?? 0) + 1 })
@@ -502,14 +502,17 @@ export const createDirSyncContext = (
 
   const syncFeed = async (sessionID: string, setStore: Setter, captured: string) => {
     const cache = globalSync.transcript
-    if (!mobile || !cache?.enabled || cache.feedCapability() === false) return false
+    if (!cache?.enabled || (!mobile && !cache.remote) || cache.feedCapability() === false) return false
     const key = keyFor(directory, sessionID)
     feedDeferred.delete(key)
     setMeta("error", key, undefined)
     setMeta("loading", key, true)
     try {
       for (let page = 0; page < 256; page++) {
-        const token = cache.beginFeed(directory, sessionID)
+        // Acquire the canonical base before choosing a cursor, not after dispatching its request.
+        const fresh = await cache.beginFetch(directory, sessionID, () => cache.resetFeed(directory, sessionID, true), true)
+        if (captured !== version() || !tracked(directory, sessionID)) return true
+        const token = cache.beginFeed(directory, sessionID, fresh)
         const result = token.cursor
           ? await client.session.transcriptChanges({ sessionID, directory, cursor: token.cursor, limit: "100" },
               { throwOnError: false, signal: globalSync.recovery?.signal() })
@@ -565,8 +568,10 @@ export const createDirSyncContext = (
           return true
         }
         const oldest = meta.history[key] ? store.message[sessionID]?.[0] : undefined
-        const rendered = oldest ? entry.session.filter((message) => compareMessages(message, oldest) >= 0) :
+        const cropped = oldest ? entry.session.filter((message) => compareMessages(message, oldest) >= 0) :
           entry.session.slice(-Math.max(initialMessagePageSize, meta.limit[key] ?? 0))
+        // A restored generation can predate the old history anchor entirely.
+        const rendered = cropped.length ? cropped : entry.session.slice(-initialMessagePageSize)
         const ids = new Set(rendered.map((message) => message.id))
         const next = mergeOptimisticPage({ session: rendered, part: entry.part.filter((item) => ids.has(item.id)),
           complete: entry.complete && rendered.length === entry.session.length,
@@ -656,7 +661,13 @@ export const createDirSyncContext = (
       get: getSession,
       error: (sessionID: string) => meta.error[keyFor(directory, sessionID)],
       deactivate() { for (const id of seen.get(directory) ?? []) globalSync.transcript?.deactivate(directory, id) },
-      refresh() { return Promise.allSettled([...(seen.get(directory) ?? [])].map((id) => this.sync(id, { force: true }))) },
+      refresh() {
+        return Promise.allSettled([...(seen.get(directory) ?? [])].map(async (id) => {
+          // A reconnect must read after the gap, not merely join a pre-disconnect response.
+          await inflight.get(keyFor(directory, id))?.catch(() => undefined)
+          return this.sync(id, { force: true })
+        }))
+      },
       optimistic: {
         add(input: { directory?: string; sessionID: string; message: Message; parts: Part[] }) {
           const _directory = input.directory ?? directory

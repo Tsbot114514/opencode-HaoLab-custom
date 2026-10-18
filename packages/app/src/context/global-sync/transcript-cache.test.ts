@@ -614,6 +614,40 @@ describe("mobile recent-page authority", () => {
 })
 
 describe("persistent transcript pages", () => {
+  for (const generation of ["old", "new"]) test(`a persisted feed reset ${generation === "old" ? "retains same-generation" : "discards old-generation"} history after restart`, async () => {
+    const source = disk()
+    const cache = createTranscriptCache(source.storage, "sidecar.v1")
+    await cache.ready
+    cache.applyFeed("/work", "s", cache.beginFeed("/work", "s"), {
+      cursor: "old-cursor", generation: "old", session: title, page: page(0, 20), version: 20,
+    })
+    cache.resetFeed("/work", "s")
+    await cache.flush()
+    cache.dispose()
+    await cache.flush()
+
+    const restarted = createTranscriptCache(source.storage, "sidecar.v1")
+    await restarted.ready
+    expect(restarted.feedEntry("/work", "s")?.session).toEqual(page(0, 20).session)
+    expect(restarted.feedEntry("/work", "s")?.syncGeneration).toBe("old")
+    expect(restarted.feedEntry("/work", "s")?.feed).toBeUndefined()
+    const token = restarted.beginFeed("/work", "s")
+    expect(token.cursor).toBeUndefined()
+    const result = restarted.applyFeed("/work", "s", token, {
+      cursor: "replacement-cursor", generation, session: title, page: page(10, 30), version: 30,
+    })
+    const expected = page(generation === "old" ? 0 : 10, 30)
+    expect(result?.entry.session).toEqual(expected.session)
+    expect(result?.entry.part).toEqual(expected.part)
+    expect(result?.entry.cursor).toBe(expected.cursor)
+    expect(result?.entry.complete).toBe(expected.complete)
+    expect(result?.checkpointed).toBe(true)
+    await restarted.flush()
+    expect(JSON.parse(source.data.get("sidecar.v1")!).entries[0].session).toEqual(expected.session)
+    restarted.dispose()
+    await restarted.flush()
+  })
+
   test("cold messages dispatch while metadata, grant acquisition and an unrelated disk write are held", async () => {
     let releaseWrite!: () => void
     let releaseGrant!: () => void

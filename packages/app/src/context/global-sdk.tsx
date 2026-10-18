@@ -23,7 +23,9 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
     const abort = new AbortController()
     const [recovery, setRecovery] = createStore({ epoch: 0, reachable: server.connection.state() === "connected" })
     const available = () => !mobile || (recovery.reachable && server.connection.active() && server.connection.state() !== "offline")
-    const reads = mobile ? createMobileReadTransport(platform.fetch ?? globalThis.fetch, available) : undefined
+    const reads = mobile || server.current?.type === "tunnel"
+      ? createMobileReadTransport(platform.fetch ?? globalThis.fetch, available, 10_000, !mobile)
+      : undefined
     let connection = untrack(() => ({ revision: server.connection.revision(), blocked: !server.connection.active() || server.connection.state() === "offline" }))
     const invalidateReads = () => {
       if (!reads) return

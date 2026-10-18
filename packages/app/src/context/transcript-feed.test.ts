@@ -144,12 +144,15 @@ function fixture(cache: ReturnType<typeof createTranscriptCache>, fetcher: (requ
   })
 }
 
-describe("mobile durable transcript feed", () => {
+describe.each([
+  { name: "mobile", mobile: true, scope: "sidecar.v1" },
+  { name: "desktop", mobile: false, scope: `tunnel.v1.${"a".repeat(64)}` },
+])("$name durable transcript feed", ({ mobile, scope }) => {
   const host = window as Window & { __HAOLAB_MOBILE__?: boolean }
   let previous: boolean | undefined
   beforeEach(() => {
     previous = host.__HAOLAB_MOBILE__
-    host.__HAOLAB_MOBILE__ = true
+    host.__HAOLAB_MOBILE__ = mobile
   })
   afterEach(() => {
     host.__HAOLAB_MOBILE__ = previous
@@ -158,7 +161,7 @@ describe("mobile durable transcript feed", () => {
 
   test("cold snapshot is one GET; restart uses only changes, retaining a 100KB unchanged sibling", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     const initial = snapshot()
     initial.items[19].parts.push({
       id: "large_tool_output",
@@ -186,7 +189,7 @@ describe("mobile durable transcript feed", () => {
     await cache.flush()
     first.dispose()
     cache.dispose()
-    const restored = createTranscriptCache(storage.storage, "sidecar.v1")
+    const restored = createTranscriptCache(storage.storage, scope)
     const changed = delta("opaque-edited", [
       { seq: 11, type: "part.upsert", info: message(299), part: text(299, "small edit") },
     ])
@@ -201,14 +204,47 @@ describe("mobile durable transcript feed", () => {
       state: { output: "x".repeat(100_000) },
     })
     await restored.flush()
-    expect(JSON.parse(storage.data.get("sidecar.v1")!).entries[0].syncCursor).toBe("opaque-edited")
+    expect(JSON.parse(storage.data.get(scope)!).entries[0].syncCursor).toBe("opaque-edited")
     second.dispose()
     restored.dispose()
   })
 
+  test("reconnect refresh catches up after a held pre-gap response instead of joining it", async () => {
+    const cache = createTranscriptCache(disk().storage, scope)
+    const entered = Promise.withResolvers<void>()
+    const held = Promise.withResolvers<Response>()
+    const cursors: (string | null)[] = []
+    const mounted = fixture(cache, async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname.endsWith("/snapshot")) return Response.json(snapshot("before-gap"), { headers })
+      cursors.push(url.searchParams.get("cursor"))
+      if (cursors.length === 1) { entered.resolve(); return held.promise }
+      return Response.json(delta("after-gap", [
+        { seq: 11, type: "part.upsert", info: message(299), part: text(299, "written while offline") },
+      ]), { headers })
+    })
+    try {
+      await mounted.context.session.sync(sessionID, { force: true })
+      const old = mounted.context.session.sync(sessionID, { force: true })
+      await entered.promise
+      cache.revalidate()
+      const refresh = mounted.context.session.refresh()
+      held.resolve(Response.json(delta("pre-gap-response"), { headers }))
+      await old
+      await refresh
+      expect(cursors).toEqual(["before-gap", "pre-gap-response"])
+      expect(cache.feedEntry(directory, sessionID)?.syncCursor).toBe("after-gap")
+      expect(mounted.store.part[message(299).id]?.[0]).toMatchObject({ text: "written while offline" })
+    } finally {
+      held.resolve(Response.json(delta(), { headers }))
+      mounted.dispose()
+      cache.dispose()
+    }
+  })
+
   test("300 cached messages reconcile unchanged in one 300ms RTT with a tiny body and no history scan", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     await cache.ready
     cache.applyFeed(directory, sessionID, cache.beginFeed(directory, sessionID), {
       cursor: "base",
@@ -251,7 +287,7 @@ describe("mobile durable transcript feed", () => {
 
   test("paged current-state versions beyond the acknowledged prefix resume exactly and delete parts/messages", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     let held: (() => void) | undefined
     let entered = false
     const mounted = fixture(cache, async (request) => {
@@ -276,13 +312,13 @@ describe("mobile durable transcript feed", () => {
     const pending = mounted.context.session.sync(sessionID, { force: true }).catch(() => undefined)
     while (!entered) await Bun.sleep(0)
     await cache.flush()
-    expect(JSON.parse(storage.data.get("sidecar.v1")!).entries[0].syncCursor).toBe("prefix-1")
+    expect(JSON.parse(storage.data.get(scope)!).entries[0].syncCursor).toBe("prefix-1")
     mounted.transport.invalidate()
     await pending
     held?.()
     mounted.dispose()
     cache.dispose()
-    const restored = createTranscriptCache(storage.storage, "sidecar.v1")
+    const restored = createTranscriptCache(storage.storage, scope)
     const next = fixture(restored, async (request) => {
       expect(new URL(request.url).searchParams.get("cursor")).toBe("prefix-1")
       return Response.json(
@@ -305,7 +341,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("unloaded old edits do not create ghosts; owner info admits future assistant without loading its parent", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     const assistant: Message = {
       id: message(301).id,
       sessionID,
@@ -342,7 +378,7 @@ describe("mobile durable transcript feed", () => {
 
   for (const code of [400, 410])
     test(`${code} reinitializes atomically without clearing cached UI while snapshot is held`, async () => {
-      const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+      const cache = createTranscriptCache(disk().storage, scope)
       let snapshots = 0
       let release: ((response: Response) => void) | undefined
       const mounted = fixture(cache, async (request) => {
@@ -369,8 +405,36 @@ describe("mobile durable transcript feed", () => {
       cache.dispose()
     })
 
+  test("a replacement snapshot older than the history anchor still displays its recent messages", async () => {
+    const cache = createTranscriptCache(disk().storage, scope)
+    let snapshots = 0
+    const mounted = fixture(cache, async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname.endsWith("/message")) return Response.json(items(260, 280), {
+        headers: { "x-next-cursor": transcriptCursor(message(260)) },
+      })
+      if (url.pathname.endsWith("/changes")) return Response.json({
+        _tag: "TranscriptCursorExpiredError", reason: "session-reset", message: "expired",
+      }, { status: 410, headers })
+      if (++snapshots === 1) return Response.json(snapshot(), { headers })
+      return Response.json({ ...snapshot("replacement", 0, 20), generation: "replacement-generation" }, { headers })
+    })
+    try {
+      await mounted.context.session.sync(sessionID, { force: true })
+      await mounted.context.session.history.loadMore(sessionID)
+      expect(mounted.store.message[sessionID]).toHaveLength(40)
+      await mounted.context.session.sync(sessionID, { force: true })
+      expect(mounted.store.message[sessionID]?.map((info) => info.id)).toEqual(items(0, 20).map((item) => item.info.id))
+      expect(mounted.context.session.history.more(sessionID)).toBe(false)
+      expect(cache.feedEntry(directory, sessionID)?.syncCursor).toBe("replacement")
+    } finally {
+      mounted.dispose()
+      cache.dispose()
+    }
+  })
+
   test("SSE racing a delta preserves dirty text, applies unaffected edits, holds cursor, then reconciles on idle", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     let first = true
     const mounted = fixture(cache, async () => {
@@ -434,7 +498,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("SSE during the first snapshot stays visible and does not grant a cursor", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     const mounted = fixture(
       cache,
@@ -457,7 +521,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("old A HTML route 404 uses legacy reads; marked deletion clears contents; auth/malformed responses never fall back", async () => {
-    const legacy = createTranscriptCache(disk().storage, "sidecar.v1")
+    const legacy = createTranscriptCache(disk().storage, scope)
     const old = fixture(legacy, async (request) => {
       const path = new URL(request.url).pathname
       if (path.includes("/transcript/"))
@@ -472,7 +536,7 @@ describe("mobile durable transcript feed", () => {
     old.dispose()
     legacy.dispose()
     for (const code of [401, 403, 404, 200]) {
-      const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+      const cache = createTranscriptCache(disk().storage, scope)
       let initial = true
       const mounted = fixture(cache, async () => {
         if (initial) {
@@ -514,7 +578,7 @@ describe("mobile durable transcript feed", () => {
           await storage.storage.setItem(key, value)
         },
       },
-      "sidecar.v1",
+      scope,
     )
     const mounted = fixture(cache, async (request) =>
       Response.json(new URL(request.url).pathname.endsWith("snapshot") ? snapshot() : delta("new"), { headers }),
@@ -525,7 +589,7 @@ describe("mobile durable transcript feed", () => {
     await mounted.context.session.sync(sessionID, { force: true })
     await cache.flush()
     expect(cache.persistenceError()?.operation).toBe("write")
-    expect(JSON.parse(storage.data.get("sidecar.v1")!).entries[0].syncCursor).toBe("opaque-0")
+    expect(JSON.parse(storage.data.get(scope)!).entries[0].syncCursor).toBe("opaque-0")
     cache.clearDirectory(directory)
     expect(cache.feedEntry(directory, sessionID)).toBeUndefined()
     mounted.dispose()
@@ -560,7 +624,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("a restore during the first snapshot and an obsolete cursor commit cannot resurrect an entry", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     const mounted = fixture(
       cache,
@@ -592,7 +656,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("history keeps the feed cursor and an in-flight delta cannot roll back a newer historical page", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     const mounted = fixture(cache, async (request) => {
       const path = new URL(request.url).pathname
@@ -627,7 +691,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("an unstamped idle race settles with one authoritative snapshot, never a busy retry loop", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     let changes = 0
     let snapshots = 0
@@ -674,7 +738,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("oversized feed bodies reject finitely without checkpointing and publish an actionable sync error", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let canceled = false
     const mounted = fixture(cache, async (request) => {
       if (new URL(request.url).pathname.endsWith("snapshot")) return Response.json(snapshot(), { headers })
@@ -712,7 +776,7 @@ describe("mobile durable transcript feed", () => {
         { headers },
       ),
     ]) {
-      const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+      const cache = createTranscriptCache(disk().storage, scope)
       let first = true
       const mounted = fixture(cache, async () => {
         if (first) {
@@ -733,7 +797,7 @@ describe("mobile durable transcript feed", () => {
 
   test("delta c3 before queued full ab2 is repaired by HTTP full abc3, not frozen as ac", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     let reads = 0
     const mounted = fixture(cache, async (request) => {
       if (new URL(request.url).pathname.endsWith("snapshot")) return Response.json(smallSnapshot(), { headers })
@@ -766,7 +830,7 @@ describe("mobile durable transcript feed", () => {
     await cache.flush()
     mounted.dispose()
     cache.dispose()
-    const restored = createTranscriptCache(storage.storage, "sidecar.v1")
+    const restored = createTranscriptCache(storage.storage, scope)
     const cold = fixture(restored, async () => Response.json(delta("cold-empty"), { headers }))
     await cold.context.session.sync(sessionID, { force: true })
     expect(cold.store.part[message(299).id]?.[0]).toMatchObject({ text: "abc" })
@@ -775,7 +839,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("same-sequence full SSE repairs an additive body and its late duplicate delta is suppressed", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     const mounted = fixture(cache, async (request) =>
       Response.json(new URL(request.url).pathname.endsWith("snapshot") ? smallSnapshot() : delta("live-full-ack"), {
         headers,
@@ -796,7 +860,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("uncovered delta4 preserves newer UI against full3 without certifying it; metadata applies and idle full4 repairs", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     let reads = 0
     const mounted = fixture(cache, async (request) => {
@@ -843,7 +907,7 @@ describe("mobile durable transcript feed", () => {
 
   test("empty feed cannot acknowledge a provisional additive base, including across disk restart", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     const mounted = fixture(cache, async (request) =>
       Response.json(
         new URL(request.url).pathname.endsWith("snapshot")
@@ -859,7 +923,7 @@ describe("mobile durable transcript feed", () => {
     await cache.flush()
     mounted.dispose()
     cache.dispose()
-    const restored = createTranscriptCache(storage.storage, "sidecar.v1")
+    const restored = createTranscriptCache(storage.storage, scope)
     const cold = fixture(restored, async (request) => {
       expect(new URL(request.url).pathname).toEndWith("/transcript/changes")
       expect(new URL(request.url).searchParams.get("cursor")).toBe("seq-1")
@@ -877,7 +941,7 @@ describe("mobile durable transcript feed", () => {
 
   test("ab at seq 2 rejects a late b delta and older full part before cache AND reducer, then empty-ack/restart stays ab", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     let reads = 0
     const mounted = fixture(cache, async (request) => {
       if (new URL(request.url).pathname.endsWith("snapshot")) return Response.json(smallSnapshot(), { headers })
@@ -902,7 +966,7 @@ describe("mobile durable transcript feed", () => {
     await cache.flush()
     mounted.dispose()
     cache.dispose()
-    const restored = createTranscriptCache(storage.storage, "sidecar.v1")
+    const restored = createTranscriptCache(storage.storage, scope)
     const cold = fixture(restored, async (request) => {
       expect(new URL(request.url).pathname).toEndWith("/transcript/changes")
       expect(new URL(request.url).searchParams.get("cursor")).toBe("seq-3")
@@ -919,7 +983,7 @@ describe("mobile durable transcript feed", () => {
 
   test("seq 3 live delta survives seq 2 HTTP, stays provisional and resumes until full3 repairs coverage", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     let changes = 0
     let release: ((response: Response) => void) | undefined
     const mounted = fixture(cache, async (request) => {
@@ -951,7 +1015,7 @@ describe("mobile durable transcript feed", () => {
     await cache.flush()
     mounted.dispose()
     cache.dispose()
-    const restored = createTranscriptCache(storage.storage, "sidecar.v1")
+    const restored = createTranscriptCache(storage.storage, scope)
     const cold = fixture(restored, async (request) => {
       expect(new URL(request.url).searchParams.get("cursor")).toBe("seq-2")
       return Response.json(
@@ -967,7 +1031,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("stamped part/message tombstones reject late resurrection, while a new generation accepts low sequences", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let reset = false
     const nextGeneration = "new-database-session-generation"
     const mounted = fixture(cache, async (request) => {
@@ -1008,7 +1072,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("a newer live part does not suppress separately hydrated owning-message metadata", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let release: ((response: Response) => void) | undefined
     const mounted = fixture(cache, async (request) =>
       new URL(request.url).pathname.endsWith("snapshot")
@@ -1040,7 +1104,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("foreign-generation SSE never merges or retires the current generation before a verifying snapshot", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     const mounted = fixture(cache, async () => Response.json(smallSnapshot("current"), { headers }))
     await mounted.context.session.sync(sessionID, { force: true })
     mounted.event(stampDelta(100, "unknown-old", "foreign-generation"))
@@ -1057,7 +1121,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("generation changes mid-more page reset via snapshot instead of merging the foreign body", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let snapshots = 0
     let pages = 0
     const mounted = fixture(cache, async (request) => {
@@ -1093,7 +1157,7 @@ describe("mobile durable transcript feed", () => {
 
   test("missing or malformed generation fails closed without replacing the cached cursor", async () => {
     for (const invalid of [undefined, null, "", "x".repeat(257), 7]) {
-      const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+      const cache = createTranscriptCache(disk().storage, scope)
       let first = true
       const mounted = fixture(cache, async () => {
         if (first) {
@@ -1113,7 +1177,7 @@ describe("mobile durable transcript feed", () => {
   })
 
   test("unstamped duplicate delta cannot be certified by an empty page; an authoritative snapshot repairs it", async () => {
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let reads = 0
     const mounted = fixture(cache, async (request) => {
       if (new URL(request.url).pathname.endsWith("snapshot"))
@@ -1137,7 +1201,7 @@ describe("mobile durable transcript feed", () => {
 
   test("a stamped append after hydration/gap needs a confirmed base rather than certifying a missed prefix", async () => {
     const storage = disk()
-    const cache = createTranscriptCache(storage.storage, "sidecar.v1")
+    const cache = createTranscriptCache(storage.storage, scope)
     const mounted = fixture(cache, async () => Response.json({ ...smallSnapshot("ab"), version: 2 }, { headers }))
     await mounted.context.session.sync(sessionID, { force: true })
     cache.revalidate()
@@ -1166,7 +1230,7 @@ describe("mobile durable transcript feed", () => {
     const good = { ...smallSnapshot("valid"), items: [{ info: assistant, parts: [text(299, "valid")] }] }
     const decoded = decodeTranscriptSnapshot(good, directory, sessionID)
     expect(getSessionContextMetrics(decoded.page.session, []).context?.total).toBe(20)
-    const cache = createTranscriptCache(disk().storage, "sidecar.v1")
+    const cache = createTranscriptCache(disk().storage, scope)
     let response: unknown = good
     const mounted = fixture(cache, async () => Response.json(response, { headers }))
     await mounted.context.session.sync(sessionID, { force: true })

@@ -6,6 +6,45 @@ import { loadGlobalConfigQuery } from "../context/global-sync/bootstrap"
 import { createMobileReadTransport, linkAbortSignals } from "./mobile-request"
 
 describe("mobile SDK read transport", () => {
+  test("desktop feed-only protection leaves other reads and streams untouched", async () => {
+    const response = new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("data: live\n\n")) } }))
+    const requests: Request[] = []
+    const transport = createMobileReadTransport(Object.assign(async (input: RequestInfo | URL) => {
+      requests.push(new Request(input))
+      return response
+    }, { preconnect: fetch.preconnect }), () => false, 10, true)
+    expect(await transport.fetch("http://fixture.test/global/event")).toBe(response)
+    transport.invalidate()
+    await Bun.sleep(20)
+    expect(requests[0].signal.aborted).toBe(false)
+    await expect(transport.fetch("http://fixture.test/session/ses_fixture/transcript/changes?cursor=old"))
+      .rejects.toMatchObject({ name: "AbortError" })
+    expect(requests).toHaveLength(1)
+    await response.body?.cancel()
+  })
+
+  for (const body of [false, true]) test(`desktop feed-only deadline bounds stalled ${body ? "body" : "headers"}`, async () => {
+    const transport = createMobileReadTransport(Object.assign(async () => {
+      if (!body) return new Promise<Response>(() => {})
+      return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"cursor":')) } }), {
+        headers: { "content-type": "application/json" },
+      })
+    }, { preconnect: fetch.preconnect }), undefined, 20, true)
+    await expect(transport.fetch("http://fixture.test/session/ses_fixture/transcript/snapshot"))
+      .rejects.toMatchObject({ name: "TimeoutError" })
+  })
+
+  test("desktop feed-only protection exposes legacy HTML 404 for fallback", async () => {
+    const transport = createMobileReadTransport(Object.assign(async () => new Response("Not found", {
+      status: 404, headers: { "content-type": "text/html" },
+    }), { preconnect: fetch.preconnect }), undefined, 20, true)
+    const sdk = createOpencodeClient({ baseUrl: "http://fixture.test", fetch: transport.fetch, throwOnError: true })
+    const result = await sdk.session.transcriptSnapshot({ sessionID: "ses_fixture" }, { throwOnError: false })
+    expect(result.response.status).toBe(404)
+    expect(result.response.headers.get("x-opencode-transcript-feed")).toBeNull()
+    expect(result.response.headers.get("content-type")).toBe("text/plain")
+  })
+
   test("works without AbortSignal.any or throwIfAborted", async () => {
     const any = Object.getOwnPropertyDescriptor(AbortSignal, "any")
     const throwIfAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "throwIfAborted")

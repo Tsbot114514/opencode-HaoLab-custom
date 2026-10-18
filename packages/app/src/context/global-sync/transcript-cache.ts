@@ -85,7 +85,7 @@ export function createTranscriptCache(
   const tailRevisions = new Map<string, number>()
   const active = new Set<string>()
   const writes = new Map<string, Promise<void>>()
-  // Only mobile feed readers initialize these maps; Desktop retains its existing authority.
+  // Feed readers track live overlays separately from their acknowledged HTTP checkpoint.
   const live = new Map<string, Map<string, number>>()
   const generations = new Map<string, number>()
   const feedGenerations = new Map<string, string>()
@@ -298,22 +298,23 @@ export function createTranscriptCache(
       const entry = entries.get(keyFor(directory, sessionID))
       return entry ? clone(entry) : undefined
     },
-    beginFeed(directory: string, sessionID: string) {
+    beginFeed(directory: string, sessionID: string, fresh?: string) {
       const key = keyFor(directory, sessionID)
       if (!live.has(key)) live.set(key, new Map())
       if (entries.get(key)?.syncGeneration) feedGenerations.set(key, entries.get(key)!.syncGeneration!)
-      return { cursor: entries.get(key)?.syncCursor, generation: (generations.get(key) ?? 0) + (generations.get(directory) ?? 0), live: new Map(live.get(key)) }
+      return { cursor: entries.get(key)?.syncCursor, generation: (generations.get(key) ?? 0) + (generations.get(directory) ?? 0), live: new Map(live.get(key)), fresh }
     },
-    resetFeed(directory: string, sessionID: string) {
+    resetFeed(directory: string, sessionID: string, discardHistory = false) {
       const key = keyFor(directory, sessionID)
       live.delete(key)
       stamped.delete(key)
-      invalidated.delete(key)
+      if (discardHistory) invalidated.add(key)
+      else invalidated.delete(key)
       generations.set(key, (generations.get(key) ?? 0) + 1)
       const entry = entries.get(key)
       if (!entry) return
       delete entry.syncCursor
-      delete entry.syncGeneration
+      // Retained display history must keep its generation identity across a restart.
       delete entry.feed
       ranges.delete(key)
       validated.delete(key)
@@ -323,7 +324,7 @@ export function createTranscriptCache(
     applyFeed(
       directory: string,
       sessionID: string,
-      token: { cursor?: string; generation: number; live: Map<string, number> },
+      token: { cursor?: string; generation: number; live: Map<string, number>; fresh?: string },
       response: { cursor: string; generation: string; session?: Session; changes: TranscriptChange[] } |
         { cursor: string; generation: string; session: Session; page: TranscriptPage; version: number },
       overlay?: TranscriptPage,
@@ -513,13 +514,14 @@ export function createTranscriptCache(
       if (!conflicted.size) ranges.set(key, [{ start: snapshot ? response.page.session[0] : previous?.session.at(-1) }])
       tailRevisions.set(key, (tailRevisions.get(key) ?? 0) + 1)
       bump(key)
-      enqueue({ type: "write", entry })
+      enqueue({ type: "write", entry, ...(token.fresh ? { fresh: token.fresh } : {}) }, previous)
       trim()
       changed()
       return { entry: clone(entry), checkpointed: !conflicted.size && !!entry.syncCursor,
         metadataSafe: !dirty("session"), statusSafe: !dirty("status") }
     },
     enabled,
+    remote: enabled && scope!.startsWith("tunnel.v1."),
     async ensureSelected(directory: string, sessionID: string, before?: string) {
       await ready
       if (!storage?.transcriptReadPage || !owner || !scope) return
@@ -531,6 +533,7 @@ export function createTranscriptCache(
       const previous = entries.get(key)
       if (!previous) {
         entries.set(key, page)
+        if (page.feed && !page.syncCursor) invalidated.add(key)
         return
       }
       const messages = new Map([...page.session, ...previous.session].map((message) => [message.id, message]))
@@ -569,12 +572,12 @@ export function createTranscriptCache(
     deactivate: (directory: string, sessionID: string) => {
       active.delete(keyFor(directory, sessionID))
     },
-    async beginFetch(directory: string, sessionID: string, onRevalidate?: () => void) {
+    async beginFetch(directory: string, sessionID: string, onRevalidate?: () => void, beforeRequest = false) {
       await ready
       if (!storage?.transcriptAcquire || !owner || !scope) return
       const key = keyFor(directory, sessionID)
-      // Capture canonical ownership before a same-session write can rebase the owner.
-      const initial = onRevalidate && (writes.has(key) || writes.has(directory) || pending.some((operation) =>
+      // Legacy callers may already have fetched; pre-request callers can safely drain their own writes first.
+      const initial = !beforeRequest && onRevalidate && (writes.has(key) || writes.has(directory) || pending.some((operation) =>
         operation.type === "clearDirectory" ? operation.directory === directory :
           keyFor(operation.type === "write" ? operation.entry.directory : operation.directory,
             operation.type === "write" ? operation.entry.sessionID : operation.sessionID) === key))
@@ -970,7 +973,7 @@ export function createTranscriptCache(
         return // Never mirror sessions which have not been fetched.
       }
       // Freeze queued HTTP snapshots before mutating the renderer's provisional entry.
-      if (storage?.transcriptMutate) pending = pending.map((operation) =>
+      if (storage?.transcriptMutate && !entry.syncGeneration) pending = pending.map((operation) =>
         operation.type === "write" && operation.entry === entry ? { ...operation, entry: clone(entry) } : operation)
       if (event.type === "message.updated" && props.info) {
         if (!entry.session.some((message) => message.id === props.info!.id)) {
@@ -1037,7 +1040,11 @@ export function createTranscriptCache(
         const gaps = new Set(entry.gaps)
         entry.gaps = entry.session.flatMap((message, index) => index > 0 && gaps.has(message.id) ? [message.id] : [])
       }
-      if (storage?.transcriptMutate) {
+      if (storage?.transcriptMutate && entry.syncGeneration) {
+        // Body, checkpoint and entity watermarks must reach the desktop authority atomically.
+        enqueue({ type: "write", entry }, entry)
+      }
+      if (storage?.transcriptMutate && !entry.syncGeneration) {
         if (event.type === "message.removed" && props.messageID)
           enqueue({ type: "removeMessage", directory, sessionID, messageID: props.messageID })
         if (event.type === "message.updated" && props.info)
@@ -1070,7 +1077,7 @@ export function validEntry(value: unknown): value is Entry {
   )
     return false
   if (entry.syncCursor !== undefined && (!feedText(entry.syncCursor) || !entry.feed || !feedGeneration(entry.syncGeneration))) return false
-  if (entry.syncGeneration !== undefined && (!feedGeneration(entry.syncGeneration) || !entry.feed)) return false
+  if (entry.syncGeneration !== undefined && !feedGeneration(entry.syncGeneration)) return false
   if (entry.feed !== undefined && (!feedGeneration(entry.syncGeneration) || !validFeed(entry.feed, entry.directory, entry.sessionID))) return false
   const ids = new Set<string>()
   for (const message of entry.session) {

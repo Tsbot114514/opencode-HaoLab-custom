@@ -745,7 +745,8 @@ function createGlobalSync(displayCache?: DisplayCache) {
           return
         }
         if (recent) return
-        transcript.invalidate()
+        if (transcript.remote && event.type === "server.connected") transcript.revalidate()
+        else transcript.invalidate()
         if (transcript.enabled) for (const context of dirSyncContexts.values()) void context.session.refresh()
         for (const directory of Object.keys(children.children)) {
           queue.push(directory)

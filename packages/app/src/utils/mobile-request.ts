@@ -22,7 +22,7 @@ export function linkAbortSignals(controller: AbortController, signals: AbortSign
   return () => cleanup.forEach((remove) => remove())
 }
 
-export function createMobileReadTransport(fetcher: typeof fetch, available = () => true, timeout = 10_000) {
+export function createMobileReadTransport(fetcher: typeof fetch, available = () => true, timeout = 10_000, transcriptOnly = false) {
   let controller = new AbortController()
   return {
     signal: () => controller.signal,
@@ -32,6 +32,8 @@ export function createMobileReadTransport(fetcher: typeof fetch, available = () 
     },
     fetch: Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init)
+      const feed = /\/session\/[^/]+\/transcript\/(snapshot|changes)$/.test(new URL(request.url).pathname)
+      if (transcriptOnly && !feed) return fetcher(request)
       // Reconciliation is a read-only POST. Other POSTs, including prompts, remain untouched.
       if (request.method !== "GET" && request.method !== "HEAD" &&
         !(request.method === "POST" && new URL(request.url).pathname === "/session/sidebar/reconcile")) return fetcher(request)
@@ -44,7 +46,6 @@ export function createMobileReadTransport(fetcher: typeof fetch, available = () 
         return await abortable(signal, async () => {
           const response = await fetcher(new Request(request, { signal }))
           // Ordinary SDK reads are finite. Keep the deadline until the complete body arrives.
-          const feed = /\/session\/[^/]+\/transcript\/(snapshot|changes)$/.test(new URL(request.url).pathname)
           const chunks: Uint8Array[] = []
           const reader = feed ? response.body?.getReader() : undefined
           let size = 0

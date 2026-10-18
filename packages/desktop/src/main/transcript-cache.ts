@@ -38,6 +38,7 @@ export function createTranscriptAuthority(
       revisions: Map<string, number>
       directories: Map<string, number>
       boundaries: Map<string, number>
+      partial: Set<string>
     }
   >()
   const grants = new Map<string, { owner: string; key: string; revision: number; directory: number }>()
@@ -96,6 +97,7 @@ export function createTranscriptAuthority(
         revisions: new Map(),
         directories: new Map(),
         boundaries: new Map(),
+        partial: new Set(),
       })
       return JSON.stringify({ version: 1, entries: indexOnly ? [] : [...value.entries.values()], owner })
     },
@@ -108,6 +110,8 @@ export function createTranscriptAuthority(
       if (!owner || owner.client !== client || owner.scope !== scope || typeof directory !== "string" || typeof sessionID !== "string" || (before !== undefined && typeof before !== "string")) return
       const entry = value.entries.get(keyFor(directory, sessionID))
       if (!entry) return
+      // A feed cursor checkpoints the whole base, never just the latest lazy page.
+      if (before === undefined && (entry.feed || entry.syncGeneration)) return structuredClone(entry)
       const end = before ? entry.session.findIndex((message) => transcriptCursor(message) === before) : entry.session.length
       if (end < 0 || end === 0 && !entry.complete) return
       const gaps = new Set(entry.gaps)
@@ -142,6 +146,7 @@ export function createTranscriptAuthority(
         token: fresh,
         epoch: Math.max(revision, boundary),
         revalidate:
+          owner.partial.has(key) ||
           revision > (owner.revisions.get(key) ?? owner.generation) ||
           boundary > Math.max(owner.boundaries.get(key) ?? 0, owner.directories.get(directory) ?? owner.generation),
       }
@@ -186,6 +191,8 @@ export function createTranscriptAuthority(
               Math.max(owner.boundaries.get(key) ?? 0, owner.directories.get(entry.directory) ?? owner.generation))
         )
           continue
+        if (!fresh && operation.type === "write" && owner.partial.has(key) &&
+          (!operation.page || !operation.range || operation.reset)) continue
         if (operation.type === "touch") {
           const cached = value.entries.get(key)
           if (!cached) continue
@@ -197,6 +204,8 @@ export function createTranscriptAuthority(
         if (operation.type === "event" || operation.type === "removeMessage") {
           if (!previous) continue
           const next = structuredClone(previous)
+          delete next.syncCursor
+          delete next.feed
           if (operation.type === "removeMessage") {
             const index = next.session.findIndex((message) => message.id === operation.messageID)
             const successor = index >= 0 ? next.session[index + 1] : undefined
@@ -257,10 +266,25 @@ export function createTranscriptAuthority(
                 (!previous.session.some((item) => item.id === message.id) || previous.gaps?.includes(message.id))) return [message.id]
               return []
             })
-            value.entries.set(key, structuredClone({ ...operation.entry, session, part: [...parts.values()],
+            const next = structuredClone({ ...operation.entry, session, part: [...parts.values()],
               cursor: older ? previous.cursor : page.cursor, complete: older ? previous.complete : page.complete,
-              ...(gaps.length ? { gaps } : { gaps: undefined }) }))
+              ...(gaps.length ? { gaps } : { gaps: undefined }) })
+            // Range merging may retain unseen bodies that the submitted checkpoint did not cover.
+            if ((next.syncGeneration || previous.syncGeneration) && JSON.stringify([next.session, next.part, next.cursor, next.complete, next.gaps]) !==
+              JSON.stringify([operation.entry.session, operation.entry.part, operation.entry.cursor, operation.entry.complete, operation.entry.gaps])) {
+              delete next.syncCursor
+              delete next.feed
+              // A range grant cannot authorize later whole-base SSE or reset writes.
+              owner.partial.add(key)
+            }
+            if ((next.syncGeneration || previous.syncGeneration) &&
+              (current > (owner.revisions.get(key) ?? owner.generation) || directory >
+                Math.max(owner.boundaries.get(key) ?? 0, owner.directories.get(entry.directory) ?? owner.generation)))
+              owner.partial.add(key)
+            next.syncGeneration ??= previous.syncGeneration
+            value.entries.set(key, next)
           }
+          if (fresh && !operation.range && operation.entry.feed && operation.entry.syncCursor) owner.partial.delete(key)
         }
         value.revisions.set(key, ++value.generation)
         owner.revisions.set(key, value.generation)
@@ -321,7 +345,7 @@ function validOperations(value: unknown): value is TranscriptMutation[] {
         (operation.fresh === undefined || typeof operation.fresh === "string") &&
         validEntry(operation.entry) &&
         Object.keys(operation.entry).every((key) =>
-          ["directory", "sessionID", "session", "part", "cursor", "complete", "updated", "gaps"].includes(key),
+          ["directory", "sessionID", "session", "part", "cursor", "complete", "updated", "gaps", "syncCursor", "syncGeneration", "feed"].includes(key),
         )
       )
     if (
