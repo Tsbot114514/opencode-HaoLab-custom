@@ -85,7 +85,7 @@ export function decorateWorkspaceLinks(root: HTMLElement, directory: string, bas
     const href = span.dataset.workspaceHref!
     if (span.closest("a, button") || !workspacePath(directory, href, base)) continue
     const button = linkButton(href, span.title)
-    button.append(...span.childNodes)
+    while (span.firstChild) button.appendChild(span.firstChild)
     span.replaceWith(button)
   }
 }
@@ -115,7 +115,7 @@ export function decorateInlinePaths(root: HTMLElement, workspace: WorkspaceLinkA
       if (!exists || cancelled || !root.contains(code)) return
       const button = linkButton(href)
       code.replaceWith(button)
-      button.append(code)
+      button.appendChild(code)
     })
   }
   return () => {
