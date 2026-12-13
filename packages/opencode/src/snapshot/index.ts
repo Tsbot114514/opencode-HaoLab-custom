@@ -1,4 +1,4 @@
-import { Cause, Duration, Effect, Layer, Schedule, Schema, Semaphore, Context } from "effect"
+import { Cause, Clock, Duration, Effect, Layer, Schedule, Schema, Semaphore, Context } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { formatPatch, structuredPatch } from "diff"
 import path from "path"
@@ -31,6 +31,8 @@ export type FileDiff = typeof FileDiff.Type
 const log = Log.create({ service: "snapshot" })
 const prune = "7.days"
 const limit = 2 * 1024 * 1024
+const maxCandidates = 2048
+const scanBudget = { maxOutputBytes: 1024 * 1024, timeout: Duration.seconds(5) }
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
 const quote = [...cfg, "-c", "core.quotepath=false"]
@@ -87,15 +89,15 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
           const feed = (list: string[]) => list.join("\0") + "\0"
 
           const git = Effect.fnUntraced(
-            function* (cmd: string[], opts?: { cwd?: string; env?: Record<string, string>; stdin?: string }) {
+            function* (cmd: string[], opts?: { cwd?: string; env?: Record<string, string>; stdin?: string; scan?: boolean }) {
               const result = yield* appProcess.run(
                 ChildProcess.make("git", cmd, { cwd: opts?.cwd, env: opts?.env, extendEnv: true }),
-                { stdin: opts?.stdin },
+                { stdin: opts?.stdin, ...(opts?.scan ? scanBudget : {}) },
               )
               return {
-                code: ChildProcessSpawner.ExitCode(result.exitCode),
+                code: ChildProcessSpawner.ExitCode(result.stdoutTruncated ? 1 : result.exitCode),
                 text: result.stdout.toString("utf8"),
-                stderr: result.stderr.toString("utf8"),
+                stderr: result.stdoutTruncated ? "snapshot path list exceeds byte limit" : result.stderr.toString("utf8"),
               } satisfies GitResult
             },
             Effect.catch((err) =>
@@ -131,8 +133,8 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
           })
 
           const drop = Effect.fnUntraced(function* (files: string[]) {
-            if (!files.length) return
-            yield* git(
+            if (!files.length) return true
+            const result = yield* git(
               [
                 ...cfg,
                 ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
@@ -142,10 +144,11 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
                 stdin: feed(files),
               },
             )
+            return result.code === 0
           })
 
           const stage = Effect.fnUntraced(function* (files: string[]) {
-            if (!files.length) return
+            if (!files.length) return true
             const result = yield* git(
               [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
               {
@@ -153,11 +156,12 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
                 stdin: feed(files),
               },
             )
-            if (result.code === 0) return
+            if (result.code === 0) return true
             log.warn("failed to add snapshot files", {
               exitCode: result.code,
               stderr: result.stderr,
             })
+            return false
           })
 
           const exists = (file: string) => fs.exists(file).pipe(Effect.orDie)
@@ -225,33 +229,53 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
             yield* fs.copyFile(sourceIndex, path.join(state.gitdir, "index")).pipe(Effect.catch(() => Effect.void))
           })
 
+          let retryAt = 0
+          let blocked = false
+          const indexLocked = Effect.fnUntraced(function* () {
+            const file = path.join(state.gitdir, "index.lock")
+            const present = yield* exists(file)
+            if (present && !blocked) log.warn("snapshot paused while index is locked", { file })
+            blocked = present
+            return present
+          })
+
           const add = Effect.fnUntraced(function* () {
+            if ((yield* Clock.currentTimeMillis) < retryAt || (yield* indexLocked())) return false
             yield* sync()
             const [diff, other] = yield* Effect.all(
               [
                 git([...quote, ...args(["diff-files", "--name-only", "-z", "--", "."])], {
                   cwd: state.directory,
+                  scan: true,
                 }),
                 git([...quote, ...args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])], {
                   cwd: state.directory,
+                  scan: true,
                 }),
               ],
               { concurrency: 2 },
             )
             if (diff.code !== 0 || other.code !== 0) {
+              retryAt = (yield* Clock.currentTimeMillis) + 60_000
               log.warn("failed to list snapshot files", {
                 diffCode: diff.code,
                 diffStderr: diff.stderr,
                 otherCode: other.code,
                 otherStderr: other.stderr,
               })
-              return
+              return false
             }
 
-            const tracked = diff.text.split("\0").filter(Boolean)
-            const untracked = other.text.split("\0").filter(Boolean)
+            const tracked = diff.text.split("\0", maxCandidates + 1).filter(Boolean)
+            const untracked = other.text.split("\0", maxCandidates + 1).filter(Boolean)
+            // A partial index would make an omitted file look newly created on the next revert.
+            if (tracked.length + untracked.length > maxCandidates) {
+              retryAt = (yield* Clock.currentTimeMillis) + 60_000
+              log.warn("snapshot candidate limit exceeded", { directory: state.directory, maxCandidates })
+              return false
+            }
             const all = Array.from(new Set([...tracked, ...untracked]))
-            if (!all.length) return
+            if (!all.length) return true
 
             // Resolve source-repo ignore rules against the exact candidate set.
             // --no-index keeps this pattern-based even when a path is already tracked.
@@ -261,11 +285,11 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
             if (ignored.size > 0) {
               const ignoredFiles = Array.from(ignored)
               log.info("removing gitignored files from snapshot", { count: ignoredFiles.length })
-              yield* drop(ignoredFiles)
+              if (!(yield* drop(ignoredFiles))) return false
             }
 
             const allow = all.filter((item) => !ignored.has(item))
-            if (!allow.length) return
+            if (!allow.length) return true
 
             const large = new Set(
               (yield* Effect.all(
@@ -287,7 +311,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
             const block = new Set(untracked.filter((item) => large.has(item)))
             yield* sync(Array.from(block))
             // Stage only the allowed candidate paths so snapshot updates stay scoped.
-            yield* stage(allow.filter((item) => !block.has(item)))
+            return yield* stage(allow.filter((item) => !block.has(item)))
           })
 
           const cleanup = Effect.fnUntraced(function* () {
@@ -329,9 +353,13 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
                   yield* seed()
                   log.info("initialized")
                 }
-                yield* add()
+                if (!(yield* add())) return
                 const result = yield* git(args(["write-tree"]), { cwd: state.directory })
                 const hash = result.text.trim()
+                if (result.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash)) {
+                  log.warn("failed to write snapshot tree", { exitCode: result.code, stderr: result.stderr })
+                  return
+                }
                 log.info("tracking", { hash, cwd: state.directory, git: state.gitdir })
                 return hash
               }),
@@ -341,7 +369,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
           const patch = Effect.fnUntraced(function* (hash: string) {
             return yield* locked(
               Effect.gen(function* () {
-                yield* add()
+                if (!hash || !(yield* add())) return { hash, files: [] }
                 const result = yield* git(
                   [...quote, ...args(["diff", "--cached", "--no-ext-diff", "--name-only", hash, "--", "."])],
                   {
@@ -374,6 +402,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
           const restore = Effect.fnUntraced(function* (snapshot: string) {
             return yield* locked(
               Effect.gen(function* () {
+                if (yield* indexLocked()) return yield* Effect.die(new Error("Cannot restore a locked snapshot index"))
                 log.info("restore", { commit: snapshot })
                 const result = yield* git([...core, ...args(["read-tree", snapshot])], { cwd: state.worktree })
                 if (result.code === 0) {
@@ -400,6 +429,8 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
           const revert = Effect.fnUntraced(function* (patches: Patch[]) {
             return yield* locked(
               Effect.gen(function* () {
+                if (!patches.length) return
+                if (yield* indexLocked()) return yield* Effect.die(new Error("Cannot revert a locked snapshot index"))
                 const ops: { hash: string; file: string; rel: string }[] = []
                 const seen = new Set<string>()
                 for (const item of patches) {
@@ -423,8 +454,8 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
                   const tree = yield* git([...core, ...args(["ls-tree", op.hash, "--", op.rel])], {
                     cwd: state.worktree,
                   })
-                  if (tree.code === 0 && tree.text.trim()) {
-                    log.info("file existed in snapshot but checkout failed, keeping", { file: op.file, hash: op.hash })
+                  if (tree.code !== 0 || tree.text.trim()) {
+                    log.info("cannot confirm file was absent in snapshot, keeping", { file: op.file, hash: op.hash })
                     return
                   }
                   log.info("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
@@ -453,7 +484,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
                   }
 
                   const tree = yield* git(
-                    [...core, ...args(["ls-tree", "--name-only", first.hash, "--", ...run.map((item) => item.rel)])],
+                    [...core, ...args(["ls-tree", "--name-only", "-z", first.hash, "--", ...run.map((item) => item.rel)])],
                     {
                       cwd: state.worktree,
                     },
@@ -471,13 +502,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
                     continue
                   }
 
-                  const have = new Set(
-                    tree.text
-                      .trim()
-                      .split("\n")
-                      .map((item) => item.trim())
-                      .filter(Boolean),
-                  )
+                  const have = new Set(tree.text.split("\0").filter(Boolean))
                   const list = run.filter((item) => have.has(item.rel))
                   if (list.length) {
                     log.info("reverting", { hash: first.hash, files: list.length })
@@ -515,7 +540,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | AppProce
           const diff = Effect.fnUntraced(function* (hash: string) {
             return yield* locked(
               Effect.gen(function* () {
-                yield* add()
+                if (!hash || !(yield* add())) return ""
                 const result = yield* git([...quote, ...args(["diff", "--cached", "--no-ext-diff", hash, "--", "."])], {
                   cwd: state.worktree,
                 })

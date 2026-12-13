@@ -294,10 +294,12 @@ export const ToolStateCompleted = Schema.Struct({
 }).annotate({ identifier: "ToolStateCompleted" })
 export type ToolStateCompleted = Types.DeepMutable<Schema.Schema.Type<typeof ToolStateCompleted>>
 
-function truncateToolOutput(text: string, maxChars?: number) {
-  if (!maxChars || text.length <= maxChars) return text
-  const omitted = text.length - maxChars
-  return `${text.slice(0, maxChars)}\n[Tool output truncated for compaction: omitted ${omitted} chars]`
+function truncateToolOutput(text: string, maxChars?: number, old = false) {
+  const limit = Math.min(maxChars || Infinity, old ? 10_000 : Infinity)
+  if (text.length <= limit) return text
+  if (old && limit === 10_000)
+    return `${text.slice(0, limit)}\n[输出过大，后续内容已裁剪，如有需要，可再次调用工具获取]`
+  return `${text.slice(0, limit)}\n[Tool output truncated for compaction: omitted ${text.length - limit} chars]`
 }
 
 export const ToolStateError = Schema.Struct({
@@ -655,6 +657,22 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 ) {
   const result: UIMessage[] = []
   const toolNames = new Set<string>()
+  // Injected context and compaction prompts must not age real tool results.
+  const recent =
+    input
+      .flatMap((msg, index) =>
+        msg.info.role === "user" &&
+        !msg.parts.some((part) => part.type === "compaction") &&
+        msg.parts.some(
+          (part) =>
+            (part.type === "text" && !part.synthetic && !part.ignored && part.text.trim() !== "") ||
+            part.type === "file" ||
+            part.type === "subtask",
+        )
+          ? [index]
+          : [],
+      )
+      .at(-2) ?? 0
   // Track media from tool results that need to be injected as user messages
   // for providers that don't support that media type in tool results.
   //
@@ -711,7 +729,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
-  for (const msg of input) {
+  for (const [index, msg] of input.entries()) {
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
@@ -811,7 +829,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           if (part.state.status === "completed") {
             const outputText = part.state.time.compacted
               ? "[Old tool result content cleared]"
-              : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
+              : truncateToolOutput(part.state.output, options?.toolOutputMaxChars, index < recent)
             const attachments = part.state.time.compacted || options?.stripMedia ? [] : (part.state.attachments ?? [])
 
             // For providers that don't support media in tool results, extract media files
@@ -849,7 +867,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-available",
                 toolCallId: part.callID,
                 input: part.state.input,
-                output,
+                output: truncateToolOutput(output, options?.toolOutputMaxChars, index < recent),
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
@@ -859,7 +877,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-error",
                 toolCallId: part.callID,
                 input: part.state.input,
-                errorText: part.state.error,
+                errorText: truncateToolOutput(part.state.error, options?.toolOutputMaxChars, index < recent),
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
@@ -945,6 +963,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   sessionID: SessionID
   limit: number
   before?: string
+  maxBytes?: number
 }) {
   const before = input.before ? cursor.decode(input.before) : undefined
   const where = before
@@ -970,11 +989,22 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
     }
   }
 
-  const more = rows.length > input.limit
-  const slice = more ? rows.slice(0, input.limit) : rows
+  const slice = rows.slice(0, input.limit)
   const items = hydrate(slice)
+  // Never split a message. A single oversized item must advance the history cursor.
+  if (input.maxBytes !== undefined) {
+    let bytes = 2
+    for (const [i, item] of items.entries()) {
+      bytes += Buffer.byteLength(JSON.stringify(item)) + (i ? 1 : 0)
+      if (i > 0 && bytes > input.maxBytes) {
+        items.length = i
+        break
+      }
+    }
+  }
+  const more = rows.length > items.length
+  const tail = slice[items.length - 1]
   items.reverse()
-  const tail = slice.at(-1)
   return {
     items,
     more,

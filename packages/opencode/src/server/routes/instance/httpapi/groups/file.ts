@@ -2,7 +2,7 @@ import { File } from "@/file"
 import { Ripgrep } from "@/file/ripgrep"
 import { LSP } from "@/lsp/lsp"
 import { Schema } from "effect"
-import { HttpApi, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
+import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import {
@@ -11,7 +11,10 @@ import {
   WorkspaceRoutingQueryFields,
 } from "../middleware/workspace-routing"
 import { described } from "./metadata"
-import { ConflictError } from "../errors"
+import { ApiNotFoundError, ConflictError, ForbiddenError, InvalidRequestError } from "../errors"
+
+const binary = Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array())
+const transfer = { directory: Schema.NonEmptyString, path: Schema.NonEmptyString }
 
 export const FileQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
@@ -50,6 +53,7 @@ export const FilePaths = {
   findSymbol: "/find/symbol",
   list: "/file",
   content: "/file/content",
+  transfer: "/file/transfer",
   editable: "/file/editable",
   status: "/file/status",
 } as const
@@ -98,8 +102,24 @@ export const FileApi = HttpApi.make("file")
             description: "List files and directories in a specified path.",
           }),
         ),
+        HttpApiEndpoint.put("upload", FilePaths.transfer, {
+          query: Schema.Struct({ ...transfer, size: Schema.NumberFromString }),
+          payload: binary,
+          success: HttpApiSchema.NoContent,
+          error: [ForbiddenError, InvalidRequestError, ConflictError],
+        }).annotateMerge(
+          OpenApi.annotations({ identifier: "file.upload", summary: "Create a project file (16 MiB max)" }),
+        ),
+        HttpApiEndpoint.get("download", FilePaths.transfer, {
+          query: Schema.Struct(transfer),
+          success: binary,
+          error: [ForbiddenError, InvalidRequestError],
+        }).annotateMerge(
+          OpenApi.annotations({ identifier: "file.download", summary: "Download a project file (16 MiB max)" }),
+        ),
         HttpApiEndpoint.get("content", FilePaths.content, {
           query: FileQuery,
+          error: ApiNotFoundError,
           success: described(File.Content, "File content"),
         }).annotateMerge(
           OpenApi.annotations({

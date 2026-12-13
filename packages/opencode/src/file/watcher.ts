@@ -14,6 +14,7 @@ import { lazy } from "@/util/lazy"
 import { Config } from "@/config/config"
 import { FileIgnore } from "./ignore"
 import { Protected } from "./protected"
+import { subscribeWindows } from "./watcher-windows"
 import * as Log from "@opencode-ai/core/util/log"
 
 declare const OPENCODE_LIBC: string | undefined
@@ -33,15 +34,32 @@ export const Event = {
 
 const watcher = lazy((): typeof import("@parcel/watcher") | undefined => {
   try {
-    const binding = require(
-      `@parcel/watcher-${process.platform}-${process.arch}${process.platform === "linux" ? `-${OPENCODE_LIBC || "glibc"}` : ""}`,
-    )
+    const binding = require(bindingName())
     return createWrapper(binding) as typeof import("@parcel/watcher")
   } catch (error) {
     log.error("failed to load watcher binding", { error })
     return
   }
 })
+
+export function bindingName(
+  platform = process.platform,
+  arch = process.arch,
+  libc = typeof OPENCODE_LIBC === "undefined" ? undefined : OPENCODE_LIBC,
+) {
+  if (platform !== "linux") return `@parcel/watcher-${platform}-${arch}`
+  // Compiled CLI targets know their ABI; source and Node bundles detect the running libc.
+  const report = libc ? undefined : process.report?.getReport()
+  const glibc =
+    report &&
+    typeof report === "object" &&
+    "header" in report &&
+    report.header !== null &&
+    typeof report.header === "object" &&
+    "glibcVersionRuntime" in report.header &&
+    report.header.glibcVersionRuntime
+  return `@parcel/watcher-${platform}-${arch}-${libc || (glibc ? "glibc" : "musl")}`
+}
 
 function getBackend() {
   if (process.platform === "win32") return "windows"
@@ -96,7 +114,10 @@ export const layer = Layer.effect(
           )
 
           const cb: ParcelWatcher.SubscribeCallback = bridge.bind((err, evts) => {
-            // if (err) return
+            if (err) {
+              log.error("watcher callback failed", { directory: ctx.directory, error: err })
+              return
+            }
             for (const evt of evts) {
               if (evt.type === "create") void Bus.publish(ctx, Event.Updated, { file: evt.path, event: "add" })
               if (evt.type === "update") void Bus.publish(ctx, Event.Updated, { file: evt.path, event: "change" })
@@ -105,7 +126,10 @@ export const layer = Layer.effect(
           })
 
           const subscribe = (dir: string, ignore: string[]) => {
-            const pending = w.subscribe(dir, cb, { ignore, backend })
+            const pending =
+              process.platform === "win32"
+                ? subscribeWindows(w, dir, cb, { ignore, backend })
+                : w.subscribe(dir, cb, { ignore, backend })
             return Effect.gen(function* () {
               const sub = yield* Effect.promise(() => pending)
               subs.push(sub)

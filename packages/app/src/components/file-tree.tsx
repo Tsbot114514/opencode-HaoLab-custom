@@ -1,5 +1,8 @@
 import { useFile } from "@/context/file"
+import { useServer } from "@/context/server"
+import { FileTransfer } from "./file-transfer"
 import { encodeFilePath } from "@/context/file/path"
+import { MAX_TREE_DEPTH } from "@/context/file/reveal"
 import { Collapsible } from "@opencode-ai/ui/collapsible"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
@@ -9,6 +12,7 @@ import {
   For,
   Match,
   on,
+  onCleanup,
   Show,
   splitProps,
   Switch,
@@ -18,8 +22,6 @@ import {
 } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import type { FileNode } from "@opencode-ai/sdk/v2"
-
-const MAX_DEPTH = 128
 
 function pathToFileUrl(filepath: string): string {
   return `file://${encodeFilePath(filepath)}`
@@ -209,8 +211,11 @@ export default function FileTree(props: {
   _chain?: readonly string[]
 }) {
   const file = useFile()
+  const server = useServer()
+  const remote = () => !!server.current && !server.isLocal()
+  const transfers = () => remote() && !filter()
   const level = props.level ?? 0
-  const draggable = () => props.draggable ?? true
+  const draggable = () => !remote() && (props.draggable ?? true)
 
   const key = (p: string) =>
     file
@@ -383,8 +388,22 @@ export default function FileTree(props: {
     return out
   })
 
+  let root!: HTMLDivElement
+  if (level === 0) {
+    createEffect(() => {
+      if (filter() || !props.active) return
+      const frame = requestAnimationFrame(() => {
+        root.querySelector('button[aria-current="true"]')?.scrollIntoView({ block: "center", inline: "nearest" })
+      })
+      onCleanup(() => cancelAnimationFrame(frame))
+    })
+  }
+
   return (
-    <div data-component="filetree" class={`flex flex-col gap-0.5 ${props.class ?? ""}`}>
+    <div ref={root} data-component="filetree" class={`flex flex-col gap-0.5 ${props.class ?? ""}`}>
+      <Show when={transfers()}>
+        <FileTransfer path={props.path} level={level} />
+      </Show>
       <For each={nodes()}>
         {(node) => {
           const expanded = () => file.tree.state(node.path)?.expanded ?? false
@@ -428,7 +447,7 @@ export default function FileTree(props: {
                       style={`left: ${Math.max(0, 8 + level * 12 - 4) + 8}px`}
                     />
                     <Show
-                      when={level < MAX_DEPTH && !chain.includes(key(node.path))}
+                      when={level < MAX_TREE_DEPTH && !chain.includes(key(node.path))}
                       fallback={<div class="px-2 py-1 text-12-regular text-text-weak">...</div>}
                     >
                       <FileTree
@@ -451,51 +470,57 @@ export default function FileTree(props: {
                 </Collapsible>
               </Match>
               <Match when={node.type === "file"}>
-                <FileTreeNode
-                  node={node}
-                  level={level}
-                  active={props.active}
-                  nodeClass={props.nodeClass}
-                  draggable={draggable()}
-                  kinds={kinds()}
-                  marks={marks()}
-                  as="button"
-                  type="button"
-                  onClick={() => props.onFileClick?.(node)}
-                >
-                  <div class="w-4 shrink-0" />
-                  <Switch>
-                    <Match when={node.ignored}>
-                      <FileIcon
-                        node={node}
-                        class="size-4 filetree-icon filetree-icon--mono"
-                        style="color: var(--icon-weak-base)"
-                        mono
-                      />
-                    </Match>
-                    <Match when={active()}>
-                      <FileIcon
-                        node={node}
-                        class="size-4 filetree-icon filetree-icon--mono"
-                        style={kindTextColor(kind()!)}
-                        mono
-                      />
-                    </Match>
-                    <Match when={!node.ignored}>
-                      <span class="filetree-iconpair size-4">
+                <div class="flex min-w-0 items-center">
+                  <FileTreeNode
+                    node={node}
+                    level={level}
+                    active={props.active}
+                    nodeClass={props.nodeClass}
+                    draggable={draggable()}
+                    kinds={kinds()}
+                    marks={marks()}
+                    as="button"
+                    type="button"
+                    aria-current={node.path === props.active ? "true" : undefined}
+                    onClick={() => props.onFileClick?.(node)}
+                  >
+                    <div class="w-4 shrink-0" />
+                    <Switch>
+                      <Match when={node.ignored}>
                         <FileIcon
                           node={node}
-                          class="size-4 filetree-icon filetree-icon--color opacity-0 group-hover/filetree:opacity-100"
-                        />
-                        <FileIcon
-                          node={node}
-                          class="size-4 filetree-icon filetree-icon--mono group-hover/filetree:opacity-0"
+                          class="size-4 filetree-icon filetree-icon--mono"
+                          style="color: var(--icon-weak-base)"
                           mono
                         />
-                      </span>
-                    </Match>
-                  </Switch>
-                </FileTreeNode>
+                      </Match>
+                      <Match when={active()}>
+                        <FileIcon
+                          node={node}
+                          class="size-4 filetree-icon filetree-icon--mono"
+                          style={kindTextColor(kind()!)}
+                          mono
+                        />
+                      </Match>
+                      <Match when={!node.ignored}>
+                        <span class="filetree-iconpair size-4">
+                          <FileIcon
+                            node={node}
+                            class="size-4 filetree-icon filetree-icon--color opacity-0 group-hover/filetree:opacity-100"
+                          />
+                          <FileIcon
+                            node={node}
+                            class="size-4 filetree-icon filetree-icon--mono group-hover/filetree:opacity-0"
+                            mono
+                          />
+                        </span>
+                      </Match>
+                    </Switch>
+                  </FileTreeNode>
+                  <Show when={transfers()}>
+                    <FileTransfer path={node.path} name={node.name} level={level} />
+                  </Show>
+                </div>
               </Match>
             </Switch>
           )

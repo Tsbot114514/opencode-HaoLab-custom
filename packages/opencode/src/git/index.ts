@@ -1,6 +1,7 @@
 import { AppProcess } from "@opencode-ai/core/process"
 import { Effect, Layer, Context, Stream } from "effect"
 import { ChildProcess } from "effect/unstable/process"
+import { stat } from "node:fs/promises"
 import path from "node:path"
 
 const cfg = [
@@ -19,6 +20,9 @@ const cfg = [
 const out = (result: { text(): string }) => result.text().trim()
 const nuls = (text: string) => text.split("\0").filter(Boolean)
 const MAX_UNTRACKED_FILE_BYTES = 10_000_000
+// Electron runs the service in Node. A file can disappear between status and diff.
+const untrackedSize = (cwd: string, file: string) =>
+  Effect.promise(() => stat(path.join(cwd, file)).then((info) => info.size).catch(() => undefined))
 const fail = (err: unknown) =>
   ({
     exitCode: 1,
@@ -80,7 +84,7 @@ export interface Interface {
   readonly hasHead: (cwd: string) => Effect.Effect<boolean>
   readonly mergeBase: (cwd: string, base: string, head?: string) => Effect.Effect<string | undefined>
   readonly show: (cwd: string, ref: string, file: string, prefix?: string) => Effect.Effect<string>
-  readonly status: (cwd: string) => Effect.Effect<Item[]>
+  readonly status: (cwd: string, limit?: number) => Effect.Effect<Item[]>
   readonly diff: (cwd: string, ref: string) => Effect.Effect<Item[]>
   readonly stats: (cwd: string, ref: string) => Effect.Effect<Stat[]>
   readonly patch: (cwd: string, ref: string, file: string, options?: PatchOptions) => Effect.Effect<Patch>
@@ -212,12 +216,14 @@ export const layer = Layer.effect(
       return result.text()
     })
 
-    const status = Effect.fn("Git.status")(function* (cwd: string) {
-      return nuls(
-        yield* text(["status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z", "--", "."], {
-          cwd,
-        }),
-      ).flatMap((item) => {
+    const status = Effect.fn("Git.status")(function* (cwd: string, limit?: number) {
+      const result = yield* run(["status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z", "--", "."], {
+        cwd,
+        maxOutputBytes: limit === undefined ? undefined : 1024 * 1024,
+      })
+      // A preview may end midway through a UTF-8 path. Never publish that fragment.
+      const records = result.stdout.subarray(0, result.stdout.lastIndexOf(0) + 1).toString("utf8")
+      return records.split("\0", limit).flatMap((item) => {
         const file = item.slice(3)
         if (!file) return []
         const code = item.slice(0, 2)
@@ -281,7 +287,9 @@ export const layer = Layer.effect(
       file: string,
       options?: PatchOptions,
     ) {
-      if (Bun.file(path.join(cwd, file)).size > (options?.maxOutputBytes ?? MAX_UNTRACKED_FILE_BYTES)) {
+      const size = yield* untrackedSize(cwd, file)
+      if (size === undefined) return { text: "", truncated: false }
+      if (size > (options?.maxOutputBytes ?? MAX_UNTRACKED_FILE_BYTES)) {
         return { text: "", truncated: true }
       }
       const result = yield* run(
@@ -302,7 +310,8 @@ export const layer = Layer.effect(
     })
 
     const statUntracked = Effect.fn("Git.statUntracked")(function* (cwd: string, file: string) {
-      if (Bun.file(path.join(cwd, file)).size > MAX_UNTRACKED_FILE_BYTES) return
+      const size = yield* untrackedSize(cwd, file)
+      if (size === undefined || size > MAX_UNTRACKED_FILE_BYTES) return
       const result = yield* run(["diff", "--no-index", "--numstat", "--", "/dev/null", file], {
         cwd,
         maxOutputBytes: 4096,

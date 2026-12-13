@@ -21,6 +21,9 @@ describe("file path helpers", () => {
     expect(path.normalize("file:///C:/repo/src/app.ts")).toBe("src/app.ts")
     expect(path.normalize("file://C:/repo/src/app.ts")).toBe("src/app.ts")
     expect(path.normalize("c:\\repo\\src\\app.ts")).toBe("src\\app.ts")
+    expect(path.normalizeDir("C:\\repo\\src\\docs\\")).toBe("src/docs")
+    expect(path.pathFromTab(path.tab("src/app.ts"))).toBe(path.normalizeFile("C:\\repo\\src\\app.ts"))
+    expect(createPathHelpers(() => "/repo").normalizeDir("src\\docs/")).toBe("src\\docs")
   })
 
   test("keeps query/hash stripping behavior stable", () => {

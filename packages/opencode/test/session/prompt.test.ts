@@ -683,6 +683,39 @@ it.instance("loop calls LLM and returns assistant message", () =>
 )
 
 noLLMServer.instance(
+  "resuming a child with task disabled preserves scoped template grants and denies",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const parent = yield* sessions.create({ title: "Planner" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Lesson" })
+      const root = `D:\\Session Files\\${child.id}\\lesson-agent-context-templates`
+      const rules: Permission.Rule[] = [
+        { permission: "external_directory", pattern: `${root}\\*`, action: "allow" },
+        { permission: "edit", pattern: `${root}\\*`, action: "deny" },
+        { permission: "edit", pattern: "templates/*", action: "deny" },
+        { permission: "task", pattern: "*", action: "deny" },
+      ]
+      yield* sessions.setPermission({ sessionID: child.id, permission: rules.slice(0, -1) })
+      for (const text of ["resume", "repeat"]) {
+        yield* prompt.prompt({
+          sessionID: child.id,
+          agent: "general",
+          noReply: true,
+          tools: { task: false, edit: true },
+          parts: [{ type: "text", text }],
+        })
+        const saved = (yield* sessions.get(child.id)).permission ?? []
+        expect(saved).toEqual(rules)
+        expect(Permission.evaluate("external_directory", `${root}\\references\\*`, saved).action).toBe("allow")
+        expect(Permission.evaluate("external_directory", `${root}-other\\*`, saved).action).toBe("ask")
+      }
+    }),
+  { config: cfg },
+)
+
+noLLMServer.instance(
   "prompt emits v2 prompted and synthetic events",
   () =>
     Effect.gen(function* () {

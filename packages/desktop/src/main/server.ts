@@ -5,6 +5,7 @@ import type { Details } from "electron"
 import { DEFAULT_SERVER_URL_KEY, WSL_ENABLED_KEY } from "./constants"
 import { getUserShell, loadShellEnv } from "./shell-env"
 import { getStore } from "./store"
+import { createAppEnv } from "./state-paths"
 import type { SqliteMigrationProgress } from "../preload/types"
 
 export type WslConfig = { enabled: boolean }
@@ -57,13 +58,7 @@ export function setWslConfig(config: WslConfig) {
 
 export function preferAppEnv(userDataPath: string) {
   const shell = process.platform === "win32" ? null : getUserShell()
-  Object.assign(process.env, {
-    ...(shell ? loadShellEnv(shell) : null),
-    OPENCODE_EXPERIMENTAL_ICON_DISCOVERY: "true",
-    OPENCODE_EXPERIMENTAL_FILEWATCHER: "true",
-    OPENCODE_CLIENT: "desktop",
-    XDG_STATE_HOME: process.env.XDG_STATE_HOME ?? userDataPath,
-  })
+  Object.assign(process.env, createAppEnv(userDataPath, shell ? loadShellEnv(shell) : null))
 }
 
 export async function spawnLocalServer(
@@ -131,7 +126,9 @@ export async function spawnLocalServer(
         return
       }
       if (message.type === "error") {
-        options.onStderr?.(`sidecar error: ${message.error.message}${message.error.stack ? `\n${message.error.stack}` : ""}`)
+        options.onStderr?.(
+          `sidecar error: ${message.error.message}${message.error.stack ? `\n${message.error.stack}` : ""}`,
+        )
         fail(Object.assign(new Error(message.error.message), { stack: message.error.stack }))
       }
     }

@@ -66,6 +66,8 @@
     "@solidjs/router": "catalog:",
     "@tanstack/solid-query": "5.91.4",
     "@thisbeyond/solid-dnd": "0.7.5",
+    "@xmldom/xmldom": "0.8.12",
+    "@zip.js/zip.js": "2.7.62",
     "diff": "catalog:",
     "effect": "catalog:",
     "fuzzysort": "catalog:",

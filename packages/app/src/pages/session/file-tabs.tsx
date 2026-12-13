@@ -3,6 +3,7 @@ import { createStore } from "solid-js/store"
 import { Dynamic } from "solid-js/web"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import type { FileSearchHandle } from "@opencode-ai/ui/file"
+import { Button } from "@opencode-ai/ui/button"
 import { useFileComponent } from "@opencode-ai/ui/context/file"
 import { cloneSelectedLineRange, previewSelectedLines } from "@opencode-ai/ui/pierre/selection-bridge"
 import { createLineCommentController } from "@opencode-ai/ui/line-comment-annotations"
@@ -12,6 +13,11 @@ import { IconButton } from "@opencode-ai/ui/icon-button"
 import { Tabs } from "@opencode-ai/ui/tabs"
 import { ScrollView } from "@opencode-ai/ui/scroll-view"
 import { showToast } from "@opencode-ai/ui/toast"
+import { workspacePath } from "@opencode-ai/ui/markdown-link"
+import { FileTransfer } from "@/components/file-transfer"
+import { usePlatform } from "@/context/platform"
+import { useSDK } from "@/context/sdk"
+import { useServer } from "@/context/server"
 import { selectionFromLines, useFile, type FileSelection, type SelectedLineRange } from "@/context/file"
 import { useComments } from "@/context/comments"
 import { useLanguage } from "@/context/language"
@@ -20,8 +26,41 @@ import { getSessionHandoff } from "@/pages/session/handoff"
 import { useSessionLayout } from "@/pages/session/session-layout"
 import { createSessionTabs } from "@/pages/session/helpers"
 import { MarkdownEditor } from "./markdown-editor"
+import { PptxPreview } from "./pptx-preview"
 
 const isMarkdownFile = (path: string) => /\.(?:md|markdown)$/i.test(path)
+
+function DocumentAction(props: { path: string }) {
+  const server = useServer()
+  const sdk = useSDK()
+  const platform = usePlatform()
+  const language = useLanguage()
+  const document = createMemo(() => {
+    const current = server.current
+    if (current?.type !== "sidecar" || current.variant !== "base" || !platform.openPath) return
+    const relative = workspacePath(sdk.directory, props.path)
+    if (!relative || !/\.(pdf|docx|xlsx|pptx|odt|ods|odp)$/i.test(relative)) return
+    return `${sdk.directory.replace(/[\\/]+$/, "")}/${relative}`
+  })
+  return (
+    <Switch>
+      <Match when={!server.isLocal() && props.path}>
+        <FileTransfer path={props.path} name={props.path.split(/[\\/]/).pop()} level={0} showLabel />
+      </Match>
+      <Match when={document()}>
+        {(path) => (
+          <Button variant="secondary" size="small" onClick={() => {
+            void platform.openPath?.(path()).catch((error) => showToast({
+              title: language.t("toast.file.loadFailed.title"), description: String(error), variant: "error",
+            }))
+          }}>
+            {language.locale().startsWith("zh") ? "用默认应用打开" : "Open with default app"}
+          </Button>
+        )}
+      </Match>
+    </Switch>
+  )
+}
 
 function FileCommentMenu(props: {
   moreLabel: string
@@ -219,7 +258,7 @@ export function FileTabContent(props: { tab: string }) {
     return file.get(p)
   })
   const contents = createMemo(() => state()?.content?.content ?? "")
-  const cacheKey = createMemo(() => sampledChecksum(contents()))
+  const cacheKey = createMemo(() => `${sessionKey()}:${path()}:${sampledChecksum(contents())}`)
   const selectedLines = createMemo<SelectedLineRange | null>(() => {
     const p = path()
     if (!p) return null
@@ -316,7 +355,7 @@ export function FileTabContent(props: { tab: string }) {
   const markdownPath = createMemo(() => {
     const value = path()
     if (!value || !isMarkdownFile(value)) return
-    return value
+    return { session: sessionKey(), path: value }
   })
 
   const commentsUi = createLineCommentController({
@@ -373,6 +412,7 @@ export function FileTabContent(props: { tab: string }) {
       if (activeFileTab() !== props.tab) return
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
       if (event.key.toLowerCase() !== "f") return
+      if (/\.pptx?$/i.test(path() ?? "")) return
 
       event.preventDefault()
       event.stopPropagation()
@@ -422,7 +462,7 @@ export function FileTabContent(props: { tab: string }) {
     scrollSync.queueRestore()
   })
 
-  const renderFile = (source: string) => {
+  const renderFile = () => {
     return (
       <div class="relative overflow-hidden pb-40">
         <Dynamic
@@ -430,7 +470,7 @@ export function FileTabContent(props: { tab: string }) {
           mode="text"
           file={{
             name: path() ?? "",
-            contents: source,
+            contents: contents(),
             cacheKey: cacheKey(),
           }}
           enableLineSelection
@@ -474,20 +514,40 @@ export function FileTabContent(props: { tab: string }) {
     <Tabs.Content value={props.tab} class="mt-3 relative h-full">
       <ScrollView class="h-full" viewportRef={scrollSync.setViewport} onScroll={scrollSync.handleScroll as any}>
         <Show
+          keyed
           when={markdownPath()}
           fallback={
             <Switch>
-              <Match when={state()?.loaded}>{renderFile(contents())}</Match>
-              <Match when={state()?.loading}>
-                <div class="px-6 py-4 text-text-weak">{language.t("common.loading")}...</div>
+              <Match when={state()?.loaded && /\.pptx?$/i.test(path() ?? "")}>
+                <DocumentAction path={path() ?? ""} />
+                <PptxPreview content={state()?.content?.encoding === "base64" ? contents() : ""} legacy={/\.ppt$/i.test(path() ?? "")} />
               </Match>
-              <Match when={state()?.error}>{(err) => <div class="px-6 py-4 text-text-weak">{err()}</div>}</Match>
+              <Match when={state()?.loaded && state()?.content?.type === "binary" && !contents()}>
+                <div class="px-6 py-4 space-y-3 text-text-weak">
+                  <p>{language.t("session.files.binaryContent")}</p>
+                  <DocumentAction path={path() ?? ""} />
+                </div>
+              </Match>
+              <Match when={state()?.loaded}>{renderFile()}</Match>
+              <Match when={state()?.error}>
+                {(err) => (
+                  <div role="alert" class="px-6 py-4 text-text-weak">
+                    {err()}
+                    <Button variant="ghost" onClick={() => void file.load(props.tab, { force: true })}>
+                      {language.t("markdownEditor.reload")}
+                    </Button>
+                  </div>
+                )}
+              </Match>
+              <Match when={path()}>
+                <div role="status" class="px-6 py-4 text-text-weak">{language.t("common.loading")}...</div>
+              </Match>
             </Switch>
           }
         >
           {(markdown) => (
             <div class="relative pb-40">
-              <MarkdownEditor path={markdown()} onReady={scrollSync.queueRestore} />
+              <MarkdownEditor path={markdown.path} onReady={scrollSync.queueRestore} />
             </div>
           )}
         </Show>

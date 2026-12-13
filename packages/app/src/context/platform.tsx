@@ -53,6 +53,7 @@ export type FatalRendererErrorLog = {
 }
 
 export type RemoteStatus = {
+  cacheKey?: string
   enabled: boolean
   online: boolean
   hasAuthKey: boolean
@@ -78,6 +79,12 @@ export type Platform = {
 
   /** Open a local path in a local app (desktop only) */
   openPath?(path: string, app?: string): Promise<void>
+
+  /** Local desktop only. Pass the workspace root and a relative file path. */
+  workspaceFileAction?(input: { directory: string; path: string; action: "open" | "reveal" }): Promise<void>
+
+  /** Prompt to save a new document (up to 16 MiB) and open it. Cancellation is a no-op. */
+  openDownloadedFile?(input: { name: string; bytes: Uint8Array }): Promise<void>
 
   /** Restart the app  */
   restart(): Promise<void>

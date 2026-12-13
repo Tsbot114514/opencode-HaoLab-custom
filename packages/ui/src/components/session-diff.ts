@@ -25,6 +25,18 @@ export type ViewDiff = {
 }
 
 const cache = new Map<string, FileDiffMetadata>()
+const MAX_CACHE_ENTRIES = 64
+const MAX_CACHE_CHARS = 64 * 1024
+
+export const REVIEW_PAGE_SIZE = 50
+
+export function reviewPage<T extends { file: string }>(rows: T[], page: number, focus?: string) {
+  const count = Math.max(1, Math.ceil(rows.length / REVIEW_PAGE_SIZE))
+  const target = focus ? rows.findIndex((item) => item.file === focus) : -1
+  const index = target < 0 ? Math.max(0, Math.min(page, count - 1)) : Math.floor(target / REVIEW_PAGE_SIZE)
+  const start = index * REVIEW_PAGE_SIZE
+  return { count, index, items: rows.slice(start, start + REVIEW_PAGE_SIZE) }
+}
 
 function patch(diff: ReviewDiff) {
   if (typeof diff.patch === "string") {
@@ -94,14 +106,18 @@ function patch(diff: ReviewDiff) {
 }
 
 function file(file: string, patch: string, before: string, after: string, partial = false) {
-  const hit = cache.get(patch)
+  const key = patch.length <= MAX_CACHE_CHARS ? `${file}\0${patch}` : undefined
+  const hit = key ? cache.get(key) : undefined
   if (hit) return hit
 
   let value: FileDiffMetadata | undefined
   if (partial) value = parsePatchFiles(patch)[0]?.files[0]
   if (value === undefined) value = parseDiffFromFile({ name: file, contents: before }, { name: file, contents: after })
 
-  cache.set(patch, value)
+  if (key) {
+    if (cache.size >= MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value!)
+    cache.set(key, value)
+  }
   return value
 }
 

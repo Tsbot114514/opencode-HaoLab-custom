@@ -294,7 +294,7 @@ function databaseState(directory: string) {
   })
 }
 
-async function fileHash(file: string) {
+export async function fileHash(file: string) {
   const stat = await fs.stat(file)
   if (!stat.isFile() || stat.size > maxTotal + maxEntries * 4096)
     throw new Error("File exceeds migration fingerprint bounds")

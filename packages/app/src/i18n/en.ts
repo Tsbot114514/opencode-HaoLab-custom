@@ -566,6 +566,8 @@ export const dict = {
   "session.review.change.one": "Change",
   "session.review.change.other": "Changes",
   "session.review.loadingChanges": "Loading changes...",
+  "session.review.limited": "Partial preview. Some files show names only.",
+  "session.review.loadFailed": "Could not load Git changes. Reopen the changes panel to retry.",
   "session.review.empty": "No changes in this session yet",
   "session.review.noVcs": "No Git Version Control System detected, changes not displayed",
   "session.review.noVcs.createGit.title": "Create a Git repository",

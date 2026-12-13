@@ -16,3 +16,16 @@ export function normalizeLatexDelimiters(markdown: string) {
 function escapePercent(math: string) {
   return math.replace(/(^|[^\\])((?:\\\\)*)%/g, "$1$2\\%")
 }
+
+export function decodeMathEntities(math: string) {
+  // Decode once, and only inside math tokens; never turn ordinary Markdown into raw HTML.
+  return math.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (entity, name: string) => {
+    if (name.startsWith("#")) {
+      const point = name[1].toLowerCase() === "x" ? parseInt(name.slice(2), 16) : Number(name.slice(1))
+      return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
+        ? String.fromCodePoint(point)
+        : entity
+    }
+    return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[name.toLowerCase()]
+  })
+}

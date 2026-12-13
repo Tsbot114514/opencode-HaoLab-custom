@@ -43,6 +43,7 @@ type command struct {
 	Password string   `json:"password,omitempty"`
 	Share    string   `json:"share,omitempty"`
 	AuthKey  string   `json:"authKey,omitempty"`
+	Resume   bool     `json:"resume,omitempty"`
 }
 
 type connection struct {
@@ -202,7 +203,12 @@ func (h *helper) execute(cmd command) (*result, error) {
 			return nil, err
 		}
 		if h.bridge != nil {
-			return nil, errors.New("disconnect before connecting again")
+			if *h.peer == *peer {
+				break
+			}
+			if err := h.disconnect(); err != nil {
+				return nil, err
+			}
 		}
 		if err := h.start(peer.AuthKey); err != nil {
 			return nil, err
@@ -211,21 +217,16 @@ func (h *helper) execute(cmd command) (*result, error) {
 			return nil, err
 		}
 	case "disconnect":
-		if h.bridge != nil {
-			_ = h.bridge.Close()
-			h.bridgeConn.closeAll()
-			h.bridge = nil
-			h.bridgeConn = nil
-			h.peer = nil
-			h.bridgeAddr = ""
+		if err := h.disconnect(); err != nil {
+			return nil, err
 		}
 	case "status":
 	default:
 		return nil, errors.New("unknown command")
 	}
 	out := h.status()
-	if cmd.Command == "enable" && !out.Online && out.AuthURL == "" && h.authReady != nil {
-		// The browser URL arrives asynchronously, but the enable reply is what opens it.
+	if !cmd.Resume && (cmd.Command == "enable" || cmd.Command == "connect") && !out.Online && out.AuthURL == "" && h.authReady != nil {
+		// Only interactive enrollment needs to wait here. Saved bridges can display cached content immediately.
 		h.mu.Unlock()
 		select {
 		case <-h.authReady:
@@ -268,7 +269,8 @@ func (h *helper) start(authKey string) error {
 			return errors.New("unable to protect tailnet state")
 		}
 	}
-	_, stateErr := os.Stat(filepath.Join(state, "tailscaled.state"))
+	// tsnet restores Dir/tailscaled.state and handles first enrollment itself.
+	// A second Start during restoration can interrupt an authorized login.
 	s := &tsnet.Server{Dir: state, Hostname: "haolab-code", AuthKey: authKey, Ephemeral: false, Logf: func(string, ...any) {}, UserLogf: func(string, ...any) {}}
 	if err := s.Start(); err != nil {
 		_ = s.Close()
@@ -301,9 +303,7 @@ func (h *helper) start(authKey string) error {
 		}
 	}()
 	h.node = s
-	if authKey != "" && stateErr == nil {
-		return h.joinWithAuthKey(authKey)
-	}
+	h.lastLogin = time.Now() // tsnet.Start already initiated login if needed.
 	return nil
 }
 
@@ -313,12 +313,12 @@ func (h *helper) joinWithAuthKey(authKey string) error {
 		return errors.New("unable to access tailnet status")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	st, err := client.Status(ctx)
+	st, err := client.StatusWithoutPeers(ctx)
 	cancel()
 	if err != nil || st == nil {
 		return errors.New("unable to read tailnet status")
 	}
-	if st.BackendState == "Running" {
+	if st.BackendState != ipn.NeedsLogin.String() {
 		return nil
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
@@ -336,12 +336,16 @@ func (h *helper) status() *result {
 		client, err := h.node.LocalClient()
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			st, err := client.Status(ctx)
+			st, err := client.StatusWithoutPeers(ctx)
 			cancel()
 			if err == nil && st != nil {
 				out.Online = st.BackendState == "Running"
 				if !out.Online {
-					out.AuthURL = st.AuthURL
+					if st.BackendState == ipn.NeedsLogin.String() {
+						out.AuthURL = st.AuthURL
+					} else {
+						h.authURL = ""
+					}
 					if out.AuthURL == "" && h.authURL == "" && h.loginSince.IsZero() {
 						h.loginSince = time.Now()
 					}
@@ -357,13 +361,13 @@ func (h *helper) status() *result {
 						}
 					}
 					if out.AuthURL == "" && h.authURL == "" && h.loginError == "" && time.Since(h.loginSince) >= 30*time.Second {
-						h.loginError = "组网尚未上线，请检查入网 Auth Key、管理员审批或网络连接"
-						if h.peer == nil || h.peer.AuthKey == "" {
+						h.loginError = "组网尚未上线，请检查网络连接或管理员审批，正在自动重试"
+						if st.BackendState == ipn.NeedsLogin.String() && (h.peer == nil || h.peer.AuthKey == "") {
 							h.loginError = "组网服务尚未返回授权链接，请检查系统代理或网络；正在自动重试"
 						}
 					}
 				} else {
-					h.loginSince = time.Time{}
+					h.authURL, h.loginError, h.loginSince = "", "", time.Time{}
 				}
 				if out.Online && out.Enabled && st.Self != nil && h.shareToken != "" && h.authKey != "" {
 					host := strings.TrimSuffix(st.Self.DNSName, ".")
@@ -398,28 +402,32 @@ func (h *helper) status() *result {
 
 // recordLogin runs under h.mu; the login URL must never be persisted or logged.
 func (h *helper) recordLogin(n ipn.Notify) {
-	if n.State != nil && *n.State == ipn.Running {
+	running := n.State != nil && *n.State == ipn.Running
+	if running {
 		h.authURL = ""
-		h.loginError = ""
-		h.loginSince = time.Time{}
+	} else if n.BrowseToURL != nil && *n.BrowseToURL != "" {
+		h.authURL = *n.BrowseToURL
+	} else {
 		return
 	}
-	if n.BrowseToURL != nil && *n.BrowseToURL != "" {
-		h.authURL = *n.BrowseToURL
-		h.loginError = ""
-		h.loginSince = time.Time{}
-		if h.authReady != nil {
-			select {
-			case <-h.authReady:
-			default:
-				close(h.authReady)
-			}
+	h.loginError = ""
+	h.loginSince = time.Time{}
+	if h.authReady != nil {
+		select {
+		case <-h.authReady:
+		default:
+			close(h.authReady)
 		}
 	}
 }
 
 func shouldRetryLogin(state string, last, now time.Time) bool {
-	return (state == "NeedsLogin" || state == "NoState") && now.Sub(last) >= 5*time.Second
+	return state == ipn.NeedsLogin.String() && now.Sub(last) >= 5*time.Second
+}
+
+// Keep burst connections warm on both hops, but retire stale sockets after idle.
+func proxyTransport(dial func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	return &http.Transport{DialContext: dial, MaxIdleConns: 32, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}
 }
 
 func (h *helper) enable() error {
@@ -432,7 +440,7 @@ func (h *helper) enable() error {
 		return errors.New("unable to listen on tailnet")
 	}
 	h.shareToken = secret
-	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+	transport := proxyTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
 		h.mu.Lock()
 		upstream := h.sidecar
 		h.mu.Unlock()
@@ -440,8 +448,9 @@ func (h *helper) enable() error {
 			return nil, errors.New("invalid upstream")
 		}
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
-	}}
-	proxy := &httputil.ReverseProxy{Transport: transport, FlushInterval: -1,
+	})
+	// ReverseProxy already flushes SSE and unknown-length streams immediately.
+	proxy := &httputil.ReverseProxy{Transport: transport,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			h.mu.Lock()
 			upstream, user, password := h.sidecar, h.sidecarUser, h.sidecarPass
@@ -507,6 +516,20 @@ func (h *helper) tailnetHandler(proxy http.Handler, secret string) http.Handler 
 	})
 }
 
+func (h *helper) disconnect() error {
+	if h.bridge != nil {
+		_ = h.bridge.Close()
+		h.bridgeConn.closeAll()
+		h.bridge, h.bridgeConn, h.peer = nil, nil, nil
+		h.bridgeAddr, h.localSecret = "", ""
+	}
+	// Ordinary shutdown preserves the pairing; explicit disconnect revokes it.
+	if err := os.Remove(filepath.Join(h.stateDir, "client.token")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unable to revoke client token")
+	}
+	return nil
+}
+
 func (h *helper) connect(peer *invitation) error {
 	secret, err := loadSecret(filepath.Join(h.stateDir, "client.token"))
 	if err != nil {
@@ -517,13 +540,13 @@ func (h *helper) connect(peer *invitation) error {
 		return errors.New("unable to listen on loopback")
 	}
 	upstream := &url.URL{Scheme: "http", Host: net.JoinHostPort(peer.Host, remotePort)}
-	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+	transport := proxyTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
 		if address != upstream.Host {
 			return nil, errors.New("invalid destination")
 		}
 		return h.node.Dial(ctx, network, address)
-	}}
-	proxy := &httputil.ReverseProxy{Transport: transport, FlushInterval: -1,
+	})
+	proxy := &httputil.ReverseProxy{Transport: transport,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			stripHeaders(r.Out.Header)
 			r.SetURL(upstream)
@@ -574,6 +597,7 @@ func bridgeHandler(proxy http.Handler, address, secret, devURL string) http.Hand
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Origin", origins[0])
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Opencode-Transcript-Feed")
 		}
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 			w.Header().Add("Vary", "Access-Control-Request-Method")

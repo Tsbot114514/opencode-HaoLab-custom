@@ -7,6 +7,7 @@ import { PINCH_ZOOM_ENABLED_KEY } from "./constants"
 import { exportDebugLogs, write as writeLog } from "./logging"
 import { getStore } from "./store"
 import { createUnresponsiveSampler } from "./unresponsive"
+import { responseRoute } from "../response-route"
 
 const root = dirname(fileURLToPath(import.meta.url))
 const rendererRoot = join(root, "../renderer")
@@ -53,7 +54,7 @@ export function getBackgroundColor(): string | undefined {
 }
 
 function iconsDir() {
-  return app.isPackaged ? join(process.resourcesPath, "icons") : join(root, "../../resources/icons")
+  return app.isPackaged ? join(app.getAppPath(), "resources/icons") : join(root, "../../resources/icons")
 }
 
 function iconPath() {
@@ -153,6 +154,15 @@ export function createMainWindow() {
 
   win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
     const { responseHeaders = {} } = details
+    if (details.resourceType === "xhr" && /^https?:/.test(details.url)) {
+      const size = (name: string) => Number(Object.entries(responseHeaders).find(([key]) => key.toLowerCase() === name)?.[1]?.[0])
+      const length = size("content-length")
+      const decoded = size("x-haolab-body-bytes")
+      if (length >= 512 * 1024 || decoded >= 2 * 1024 * 1024) {
+        const route = responseRoute(details.url)
+        writeLog("window", "large response", { route, encodedBytes: length, decodedBytes: decoded || undefined })
+      }
+    }
     addRendererHeaders(details.url, responseHeaders)
     callback({ responseHeaders })
   })
@@ -277,20 +287,25 @@ function wireWindowRecovery(win: BrowserWindow, name: string) {
     return false
   }
 
-  const show = async (message: string, detail: string, wait: boolean) => {
+  const show = async (message: string, detail: string, wait: boolean, reload = false) => {
     if (showing || win.isDestroyed()) return
     showing = true
     try {
       while (!win.isDestroyed()) {
         const buttons = wait ? ["Relaunch", "Export Logs", "Keep Waiting"] : ["Relaunch", "Export Logs", "Quit"]
+        if (reload) buttons.unshift("Reload Window")
         const result = await dialog.showMessageBox(win, {
           type: "warning",
           buttons,
           defaultId: 0,
-          cancelId: 2,
+          cancelId: buttons.length - 1,
           message,
           detail,
         })
+        if (buttons[result.response] === "Reload Window") {
+          if (!win.isDestroyed()) win.webContents.reloadIgnoringCache()
+          return
+        }
         if (await handle(buttons[result.response], wait)) continue
         return
       }
@@ -347,6 +362,7 @@ function wireWindowRecovery(win: BrowserWindow, name: string) {
       "OpenCode window terminated unexpectedly",
       [`Window: ${name}`, `Reason: ${details.reason}`, `Code: ${details.exitCode ?? "<unknown>"}`].join("\n"),
       false,
+      name === "main" && details.reason === "oom",
     )
   })
   win.on("unresponsive", () => {
@@ -359,6 +375,10 @@ function wireWindowRecovery(win: BrowserWindow, name: string) {
     sampler.stopAndFlush()
   })
   win.webContents.on("console-message", (_event, level, message, line, sourceId) => {
+    if (/^\[haolab-memory\] [a-z/]+ \d+ \d+$/.test(message)) {
+      writeLog("window", "renderer metrics", { window: name, message })
+      return
+    }
     if (message.toLowerCase().includes("terminal") || sourceId.toLowerCase().includes("terminal")) {
       writeLog("pty", "console", { window: name, level, message, line, sourceId })
     }
@@ -400,7 +420,7 @@ function addRendererHeaders(value: string, headers: Record<string, any>) {
   if (isRendererUrl(value, true)) upsertKeyValue(headers, documentPolicyHeader, [jsCallStacksDocumentPolicy])
 }
 
-function isRendererUrl(value?: string, html = false) {
+export function isRendererUrl(value?: string, html = false) {
   if (!value || !URL.canParse(value)) return false
   const url = new URL(value)
   if (html && !url.pathname.endsWith(".html")) return false

@@ -49,8 +49,15 @@ function acceptsFeedGzip(header: string | undefined) {
 
 export const compressionLayer = HttpRouter.middleware<{ handles: unknown }>()((effect) =>
   Effect.gen(function* () {
-    const response = yield* effect
+    const raw = yield* effect
     const request = yield* HttpServerRequest.HttpServerRequest
+    const response =
+      request.headers.origin === "oc://renderer" &&
+      raw.body._tag === "Uint8Array" &&
+      raw.body.body.byteLength >= 2 * 1024 * 1024 &&
+      !raw.headers["content-encoding"]
+        ? HttpServerResponse.setHeader(raw, "x-haolab-body-bytes", String(raw.body.body.byteLength))
+        : raw
 
     if (request.method === "GET" && TRANSCRIPT_FEED_REGEX.test(pathOf(request.url))) {
       const vary = response.headers["vary"]

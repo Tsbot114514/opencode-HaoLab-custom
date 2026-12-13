@@ -273,16 +273,18 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         return yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
       }
 
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const desktop = request.headers.origin === "oc://renderer"
       const page = yield* SessionError.mapStorageNotFound(
         MessageV2.page({
           sessionID: ctx.params.sessionID,
-          limit: ctx.query.limit,
+          limit: desktop ? Math.min(ctx.query.limit, 20) : ctx.query.limit,
+          maxBytes: desktop ? 4 * 1024 * 1024 : undefined,
           before: ctx.query.before,
         }),
       )
       if (!page.cursor) return page.items
 
-      const request = yield* HttpServerRequest.HttpServerRequest
       // toURL() honors the Host + x-forwarded-proto headers, so the Link
       // header echoes the real origin instead of a hard-coded localhost.
       const url = Option.getOrElse(HttpServerRequest.toURL(request), () => new URL(request.url, "http://localhost"))

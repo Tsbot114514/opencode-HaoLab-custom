@@ -1,10 +1,10 @@
-import { marked } from "marked"
+import { Marked } from "marked"
+import { renderMarkdownLink } from "../components/markdown-link"
 import markedKatex from "marked-katex-extension"
 import markedShiki from "marked-shiki"
-import katex from "katex"
 import { bundledLanguages, type BundledLanguage } from "shiki"
 import { createSimpleContext } from "./helper"
-import { normalizeLatexDelimiters } from "./marked-latex"
+import { decodeMathEntities, normalizeLatexDelimiters } from "./marked-latex"
 import { getSharedHighlighter, registerCustomTheme, ThemeRegistrationResolved } from "@pierre/diffs"
 
 registerCustomTheme("OpenCode", () => {
@@ -377,53 +377,6 @@ registerCustomTheme("OpenCode", () => {
   } as unknown as ThemeRegistrationResolved)
 })
 
-function renderMathInText(text: string): string {
-  let result = text
-
-  // Display math: $$...$$
-  const displayMathRegex = /\$\$([\s\S]*?)\$\$/g
-  result = result.replace(displayMathRegex, (_, math) => {
-    try {
-      return katex.renderToString(math, {
-        displayMode: true,
-        throwOnError: false,
-      })
-    } catch {
-      return `$$${math}$$`
-    }
-  })
-
-  // Inline math: $...$
-  const inlineMathRegex = /(?<!\$)\$(?!\$)((?:[^$\\]|\\.)+?)\$(?!\$)/g
-  result = result.replace(inlineMathRegex, (_, math) => {
-    try {
-      return katex.renderToString(math, {
-        displayMode: false,
-        throwOnError: false,
-      })
-    } catch {
-      return `$${math}$`
-    }
-  })
-
-  return result
-}
-
-function renderMathExpressions(html: string): string {
-  // Split on code/pre/kbd tags to avoid processing their contents
-  const codeBlockPattern = /(<(?:pre|code|kbd)[^>]*>[\s\S]*?<\/(?:pre|code|kbd)>)/gi
-  const parts = html.split(codeBlockPattern)
-
-  return parts
-    .map((part, i) => {
-      // Odd indices are the captured code blocks - leave them alone
-      if (i % 2 === 1) return part
-      // Process math only in non-code parts
-      return renderMathInText(part)
-    })
-    .join("")
-}
-
 async function highlightCodeBlocks(html: string): Promise<string> {
   const codeBlockRegex = /<pre><code(?:\s+class="language-([^"]*)")?>([\s\S]*?)<\/code><\/pre>/g
   const matches = [...html.matchAll(codeBlockRegex)]
@@ -466,59 +419,55 @@ async function highlightCodeBlocks(html: string): Promise<string> {
 
 export type NativeMarkdownParser = (markdown: string) => Promise<string>
 
+export function createMarkdownParser(nativeParser?: NativeMarkdownParser) {
+  const jsParser = new Marked(
+    {
+      walkTokens(token) {
+        if (token.type === "inlineKatex" || token.type === "blockKatex") token.text = decodeMathEntities(token.text)
+      },
+      renderer: {
+        link({ href, title, tokens }) {
+          return renderMarkdownLink(href, title, this.parser.parseInline(tokens))
+        },
+      },
+    },
+    markedKatex({
+      throwOnError: false,
+      nonStandard: true,
+    }),
+    markedShiki({
+      async highlight(code, lang) {
+        const highlighter = await getSharedHighlighter({
+          themes: ["OpenCode"],
+          langs: [],
+          preferredHighlighter: "shiki-wasm",
+        })
+        if (!(lang in bundledLanguages)) {
+          lang = "text"
+        }
+        if (!highlighter.getLoadedLanguages().includes(lang)) {
+          await highlighter.loadLanguage(lang as BundledLanguage)
+        }
+        return highlighter.codeToHtml(code, {
+          lang: lang || "text",
+          theme: "OpenCode",
+          tabindex: false,
+        })
+      },
+    }),
+  )
+
+  return {
+    async parse(markdown: string): Promise<string> {
+      const normalized = normalizeLatexDelimiters(markdown)
+      // Math must be tokenized before Markdown can escape primes or consume TeX punctuation.
+      if (!nativeParser || normalized.includes("$")) return jsParser.parse(normalized)
+      return highlightCodeBlocks(await nativeParser(normalized))
+    },
+  }
+}
+
 export const { use: useMarked, provider: MarkedProvider } = createSimpleContext({
   name: "Marked",
-  init: (props: { nativeParser?: NativeMarkdownParser }) => {
-    const jsParser = marked.use(
-      {
-        renderer: {
-          link({ href, title, text }) {
-            const titleAttr = title ? ` title="${title}"` : ""
-            return `<a href="${href}"${titleAttr} class="external-link" target="_blank" rel="noopener noreferrer">${text}</a>`
-          },
-        },
-      },
-      markedKatex({
-        throwOnError: false,
-        nonStandard: true,
-      }),
-      markedShiki({
-        async highlight(code, lang) {
-          const highlighter = await getSharedHighlighter({
-            themes: ["OpenCode"],
-            langs: [],
-            preferredHighlighter: "shiki-wasm",
-          })
-          if (!(lang in bundledLanguages)) {
-            lang = "text"
-          }
-          if (!highlighter.getLoadedLanguages().includes(lang)) {
-            await highlighter.loadLanguage(lang as BundledLanguage)
-          }
-          return highlighter.codeToHtml(code, {
-            lang: lang || "text",
-            theme: "OpenCode",
-            tabindex: false,
-          })
-        },
-      }),
-    )
-
-    if (props.nativeParser) {
-      const nativeParser = props.nativeParser
-      return {
-        async parse(markdown: string): Promise<string> {
-          const html = await nativeParser(normalizeLatexDelimiters(markdown))
-          const withMath = renderMathExpressions(html)
-          return highlightCodeBlocks(withMath)
-        },
-      }
-    }
-
-    return {
-      parse(markdown: string) {
-        return jsParser.parse(normalizeLatexDelimiters(markdown))
-      },
-    }
-  },
+  init: (props: { nativeParser?: NativeMarkdownParser }) => createMarkdownParser(props.nativeParser),
 })

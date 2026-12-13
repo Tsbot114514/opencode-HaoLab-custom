@@ -163,6 +163,15 @@ describe("Git", () => {
     }),
   )
 
+  it.live("skips an untracked file removed after status", () =>
+    Effect.gen(function* () {
+      const tmp = yield* scopedTmpdir({ git: true })
+      const git = yield* Git.Service
+      expect(yield* git.statUntracked(tmp.path, weird)).toBeUndefined()
+      expect(yield* git.patchUntracked(tmp.path, weird)).toEqual({ text: "", truncated: false })
+    }),
+  )
+
   it.live("skips untracked files larger than the patch budget", () =>
     Effect.gen(function* () {
       const tmp = yield* scopedTmpdir({ git: true })

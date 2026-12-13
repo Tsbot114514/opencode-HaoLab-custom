@@ -818,6 +818,153 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  describe("old tool output truncation", () => {
+    const notice =
+      "[\u8f93\u51fa\u8fc7\u5927\uff0c\u540e\u7eed\u5185\u5bb9\u5df2\u88c1\u526a\uff0c\u5982\u6709\u9700\u8981\uff0c\u53ef\u518d\u6b21\u8c03\u7528\u5de5\u5177\u83b7\u53d6]"
+
+    function history(turns: number, output: string, status: "completed" | "error" | "interrupted" = "completed") {
+      return Array.from({ length: turns }).flatMap<MessageV2.WithParts>((_, index) => [
+        {
+          info: userInfo(`m-user-${index}`),
+          parts: [{ ...basePart(`m-user-${index}`, `u${index}`), type: "text", text: "run tool" }],
+        },
+        {
+          info: assistantInfo(`m-assistant-${index}`, `m-user-${index}`),
+          parts: [
+            {
+              ...basePart(`m-assistant-${index}`, `a${index}`),
+              type: "tool",
+              callID: `call-${index}`,
+              tool: "bash",
+              state:
+                status === "completed"
+                  ? {
+                      status: "completed",
+                      input: { command: "echo output" },
+                      output,
+                      title: "Shell",
+                      metadata: {},
+                      time: { start: 0, end: 1 },
+                    }
+                  : {
+                      status: "error",
+                      input: { command: "echo output" },
+                      error: status === "interrupted" ? "Tool execution aborted" : output,
+                      metadata: status === "interrupted" ? { interrupted: true, output } : {},
+                      time: { start: 0, end: 1 },
+                    },
+            },
+          ],
+        },
+      ])
+    }
+
+    for (const status of ["completed", "error", "interrupted"] as const) {
+      test.each([
+        { turns: 1, length: 10_001 },
+        { turns: 2, length: 10_001 },
+        { turns: 3, length: 10_001 },
+        { turns: 4, length: 10_001 },
+        { turns: 3, length: 10_000 },
+        { turns: 3, length: 9_999 },
+      ])(
+        `${status}: truncates only oversized results after two user turns ($turns turns, $length chars)`,
+        async (row) => {
+          const output = "a".repeat(row.length)
+          const input = history(row.turns, output, status)
+          const original = structuredClone(input)
+          const result = await MessageV2.toModelMessages(input, model)
+          const tools = result.filter((msg) => msg.role === "tool")
+
+          expect(tools).toHaveLength(row.turns)
+          tools.forEach((msg, index) => {
+            expect(msg.content).toStrictEqual([
+              {
+                type: "tool-result",
+                toolCallId: `call-${index}`,
+                toolName: "bash",
+                output: {
+                  type: status === "error" ? "error-text" : "text",
+                  value:
+                    row.turns - index > 2 && row.length > 10_000 ? `${output.slice(0, 10_000)}\n${notice}` : output,
+                },
+              },
+            ])
+          })
+          expect(result.filter((msg) => msg.role === "assistant")).toHaveLength(row.turns)
+          expect(input).toStrictEqual(original)
+        },
+      )
+    }
+
+    test("does not count synthetic, ignored, empty or compaction messages as user turns", async () => {
+      const output = "a".repeat(10_001)
+      const input = history(2, output)
+      input.push(
+        {
+          info: userInfo("m-context"),
+          parts: [{ ...basePart("m-context", "context"), type: "text", text: "context", synthetic: true }],
+        },
+        {
+          info: userInfo("m-ignored"),
+          parts: [{ ...basePart("m-ignored", "ignored"), type: "text", text: "ignored", ignored: true }],
+        },
+        {
+          info: userInfo("m-empty"),
+          parts: [],
+        },
+        {
+          info: userInfo("m-compaction"),
+          parts: [{ ...basePart("m-compaction", "compaction"), type: "compaction", auto: true }],
+        },
+      )
+
+      const result = await MessageV2.toModelMessages(input, model)
+      expect(
+        result
+          .filter((msg) => msg.role === "tool")
+          .flatMap((msg) => msg.content)
+          .filter((part) => part.type === "tool-result")
+          .map((part) => part.output),
+      ).toStrictEqual([
+        { type: "text", value: output },
+        { type: "text", value: output },
+      ])
+    })
+
+    test("honors a smaller explicit compaction limit", async () => {
+      const input = history(3, "a".repeat(10_001))
+      const result = await MessageV2.toModelMessages(input, model, { toolOutputMaxChars: 4 })
+      expect(
+        result
+          .filter((msg) => msg.role === "tool")
+          .flatMap((msg) => msg.content)
+          .filter((part) => part.type === "tool-result")
+          .map((part) => part.output),
+      ).toStrictEqual(
+        Array.from({ length: 3 }, () => ({
+          type: "text",
+          value: "aaaa\n[Tool output truncated for compaction: omitted 9997 chars]",
+        })),
+      )
+    })
+
+    test("preserves compacted placeholders instead of replaying old output", async () => {
+      const input = history(3, "a".repeat(10_001))
+      const part = input[1].parts[0]
+      if (part.type !== "tool" || part.state.status !== "completed") throw new Error("Expected completed tool")
+      part.state.time.compacted = 1
+
+      const result = await MessageV2.toModelMessages(input, model)
+      expect(
+        result.find((msg) => msg.role === "tool")?.content.find((part) => part.type === "tool-result")?.output,
+      ).toStrictEqual({
+        type: "text",
+        value: "[Old tool result content cleared]",
+      })
+    })
+  })
+
   test("converts assistant tool error into error-text tool result", async () => {
     const userID = "m-user"
     const assistantID = "m-assistant"

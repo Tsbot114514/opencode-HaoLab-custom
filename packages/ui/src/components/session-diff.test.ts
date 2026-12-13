@@ -1,7 +1,22 @@
 import { describe, expect, test } from "bun:test"
-import { normalize, text } from "./session-diff"
+import { normalize, reviewPage, text } from "./session-diff"
 
 describe("session diff", () => {
+  test("bounds the mounted review rows and jumps to a file outside the current page", () => {
+    const rows = Array.from({ length: 50_003 }, (_, i) => ({ file: `test/${i}` }))
+    expect(reviewPage(rows, 0).items).toHaveLength(50)
+    const last = reviewPage(rows, 0, "test/50002")
+    expect(last.index).toBe(1000)
+    expect(last.items).toEqual(rows.slice(-3))
+    expect(reviewPage(rows.slice(0, 25), last.index).index).toBe(0)
+    expect(reviewPage([], 2).items).toEqual([])
+  })
+
+  test("does not pin oversized patches in the shared cache", () => {
+    const diff = { file: "large.md", before: "", after: "x".repeat(70000), additions: 1, deletions: 0 }
+    expect(normalize(diff).fileDiff).not.toBe(normalize(diff).fileDiff)
+  })
+
   test("keeps unified patch content", () => {
     const diff = {
       file: "a.ts",

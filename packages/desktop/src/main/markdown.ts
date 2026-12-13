@@ -1,10 +1,10 @@
 import { marked, type Tokens } from "marked"
+import { renderMarkdownLink } from "@opencode-ai/ui/markdown-link"
 
 const renderer = new marked.Renderer()
 
-renderer.link = ({ href, title, text }: Tokens.Link) => {
-  const titleAttr = title ? ` title="${title}"` : ""
-  return `<a href="${href}"${titleAttr} class="external-link" target="_blank" rel="noopener noreferrer">${text}</a>`
+renderer.link = function ({ href, title, tokens }: Tokens.Link) {
+  return renderMarkdownLink(href, title, this.parser.parseInline(tokens))
 }
 
 export function parseMarkdown(input: string) {

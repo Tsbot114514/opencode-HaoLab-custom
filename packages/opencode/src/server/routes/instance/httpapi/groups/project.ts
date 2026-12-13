@@ -1,10 +1,14 @@
 import { Project } from "@/project/project"
 import { ProjectID } from "@/project/schema"
 import { Schema } from "effect"
-import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
+import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
-import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery } from "../middleware/workspace-routing"
+import {
+  WorkspaceRoutingMiddleware,
+  WorkspaceRoutingQuery,
+  WorkspaceRoutingQueryFields,
+} from "../middleware/workspace-routing"
 import { described } from "./metadata"
 
 const root = "/project"
@@ -24,6 +28,17 @@ const RestoreCounts = {
 }
 // A named null survives the public OpenAPI pass that strips optional null union arms.
 const MigrationNull = Schema.Null.annotate({ identifier: "ProjectMigrationNull" })
+const RestoreResult = Schema.Struct({
+  directory: Schema.String,
+  ...RestoreCounts,
+  safetyPath: Schema.Union([Schema.String, MigrationNull]),
+})
+const chunk = {
+  query: Schema.Struct({ ...WorkspaceRoutingQueryFields, offset: Schema.NumberFromString }),
+  headers: Schema.Struct({ "x-opencode-transfer": Schema.NonEmptyString }),
+  error: ProjectBackupApiError,
+}
+const binary = Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array())
 const MigrationSummary = {
   filesUpdatedAt: Schema.Union([Schema.Number, MigrationNull]),
   sessionsUpdatedAt: Schema.Union([Schema.Number, MigrationNull]),
@@ -89,11 +104,7 @@ export const ProjectApi = HttpApi.make("project")
             safetyBackup: Schema.optional(Schema.Boolean),
             previewToken: Schema.optional(Schema.String),
           }),
-          success: Schema.Struct({
-            directory: Schema.String,
-            ...RestoreCounts,
-            safetyPath: Schema.Union([Schema.String, MigrationNull]),
-          }),
+          success: RestoreResult,
           error: ProjectBackupApiError,
         }).annotateMerge(
           OpenApi.annotations({
@@ -102,6 +113,54 @@ export const ProjectApi = HttpApi.make("project")
             description:
               "Defaults to mode=merge, verify=false and safetyBackup=false. Merge runs directly without inspection or a preview token, imports absent or newer sessions as complete graphs, preserves local-only/newer sessions, and merges workspace files by ZIP mtime. Inspect is optional. verify=true enables expensive package hashes and row checks; safetyBackup=true creates a safety ZIP. mode=replace requires a fresh previewToken and explicit user confirmation because it removes local-only files and sessions. Root .git is always preserved and imported executable configuration is quarantined. Run from a management session outside the destination with target agents and external writers stopped; never blindly retry or delete recovery locks after an uncertain outcome.",
           }),
+        ),
+        HttpApiEndpoint.post("openTransfer", `${root}/transfer/open`, {
+          query: WorkspaceRoutingQuery,
+          payload: Schema.Union([
+            Schema.Struct({ role: Schema.Literal("source") }),
+            Schema.Struct({ role: Schema.Literal("target"), size: Schema.Number, sha256: Schema.String }),
+          ]),
+          success: Schema.Struct({
+            id: Schema.String,
+            size: Schema.Number,
+            sha256: Schema.String,
+            block: Schema.Number,
+          }),
+          error: ProjectBackupApiError,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "project.openTransfer",
+            summary: "Stage a source or target migration ZIP",
+          }),
+        ),
+        HttpApiEndpoint.get("readTransfer", `${root}/transfer/chunk`, { ...chunk, success: binary }).annotateMerge(
+          OpenApi.annotations({ identifier: "project.readTransfer", summary: "Read a migration block" }),
+        ),
+        HttpApiEndpoint.put("writeTransfer", `${root}/transfer/chunk`, {
+          ...chunk,
+          payload: binary,
+          success: HttpApiSchema.NoContent,
+        }).annotateMerge(
+          OpenApi.annotations({ identifier: "project.writeTransfer", summary: "Append the next migration block" }),
+        ),
+        HttpApiEndpoint.post("mergeTransfer", `${root}/transfer/merge`, {
+          query: WorkspaceRoutingQuery,
+          payload: Schema.Struct({ id: Schema.String, directory: Schema.String }),
+          success: RestoreResult,
+          error: ProjectBackupApiError,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "project.mergeTransfer",
+            summary: "Verify and incrementally merge a trusted transfer once, with safety backup",
+          }),
+        ),
+        HttpApiEndpoint.post("closeTransfer", `${root}/transfer/close`, {
+          query: WorkspaceRoutingQuery,
+          payload: Schema.Struct({ id: Schema.String }),
+          success: HttpApiSchema.NoContent,
+          error: ProjectBackupApiError,
+        }).annotateMerge(
+          OpenApi.annotations({ identifier: "project.closeTransfer", summary: "Discard a staged migration ZIP" }),
         ),
         HttpApiEndpoint.get("list", root, {
           query: WorkspaceRoutingQuery,

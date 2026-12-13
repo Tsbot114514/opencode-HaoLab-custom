@@ -9,6 +9,7 @@ export function createRefreshQueue(input: QueueInput) {
   const queued = new Map<string, string>()
   let root = false
   let running = false
+  let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
   const key = input.key ?? ((directory: string) => directory)
@@ -27,7 +28,7 @@ export function createRefreshQueue(input: QueueInput) {
   }
 
   const schedule = () => {
-    if (timer) return
+    if (disposed || timer) return
     timer = setTimeout(() => {
       timer = undefined
       void drain()
@@ -52,7 +53,7 @@ export function createRefreshQueue(input: QueueInput) {
     running = true
     try {
       while (true) {
-        if (input.paused()) return
+        if (disposed || input.paused()) return
         if (root) {
           root = false
           await input.bootstrap()
@@ -79,6 +80,8 @@ export function createRefreshQueue(input: QueueInput) {
       queued.delete(key(directory))
     },
     dispose() {
+      disposed = true
+      queued.clear()
       if (!timer) return
       clearTimeout(timer)
       timer = undefined

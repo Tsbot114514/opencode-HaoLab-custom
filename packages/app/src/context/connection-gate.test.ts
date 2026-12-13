@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { createComponent, getOwner, Suspense } from "solid-js"
+import { createComponent, createSignal, getOwner, onCleanup, Suspense } from "solid-js"
 import { insert, isServer, render } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/solid-query"
@@ -13,6 +13,98 @@ import type { QueryOptionsApi } from "./global-sync"
 
 const browserTest = isServer ? test.skip : test
 
+browserTest("sidecar status polls preserve the mounted shell and local input state", async () => {
+  const conn: ServerConnection.Sidecar = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:48121", password: "fixture" } }
+  const [connections, setConnections] = createSignal<ServerConnection.Any[]>([conn])
+  let mounts = 0
+  let cleanups = 0
+  const root = document.createElement("div")
+  const platform: Platform = {
+    platform: "desktop", openLink() {}, restart: async () => {}, back() {}, forward() {}, notify: async () => {},
+    storage: () => ({ getItem: async () => null, setItem: async () => {}, removeItem: async () => {} }),
+  }
+  const dispose = render(() => createComponent(PlatformProvider, {
+    value: platform,
+    get children() {
+      return createComponent(ServerProvider, {
+        defaultServer: ServerConnection.key(conn), disableHealthCheck: true,
+        get servers() { return connections() },
+        get children() {
+          return createComponent(ServerCache, {
+            children: (displayCache) => createComponent(ConnectionGate, {
+              displayCache, disableHealthCheck: true, loading: "loading", error: () => "offline",
+              get children() {
+                mounts++
+                onCleanup(() => cleanups++)
+                const input = document.createElement("input")
+                // Manager performs an immediate status query on every mount.
+                if (mounts === 1) queueMicrotask(() => setConnections([{ ...conn, http: { ...conn.http } }]))
+                return input
+              },
+            }),
+          })
+        },
+      })
+    },
+  }), root)
+  try {
+    await Bun.sleep(20)
+    const input = root.querySelector("input")
+    expect(input).not.toBeNull()
+    input!.value = "unsent manager draft"
+    for (let i = 0; i < 3; i++) {
+      setConnections([{ ...conn, http: { ...conn.http } }])
+      await Bun.sleep(0)
+      expect(root.querySelector("input") === input).toBe(true)
+    }
+    expect(input!.value).toBe("unsent manager draft")
+    expect(mounts).toBe(1)
+    expect(cleanups).toBe(0)
+    setConnections([{ ...conn, http: { ...conn.http, password: "rotated" } }])
+    await Bun.sleep(0)
+    expect(mounts).toBe(2)
+    expect(cleanups).toBe(1)
+    expect(root.querySelector("input") === input).toBe(false)
+  } finally { dispose() }
+})
+
+browserTest("server persistence hydration shows a loading fallback before one shell mount", async () => {
+  const conn: ServerConnection.Sidecar = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:48122" } }
+  let release: ((value: string | null) => void) | undefined
+  let mounts = 0
+  const root = document.createElement("div")
+  const platform: Platform = {
+    platform: "desktop", openLink() {}, restart: async () => {}, back() {}, forward() {}, notify: async () => {},
+    storage: () => ({
+      getItem: async (key) => key === "server" ? new Promise<string | null>((resolve) => { release = resolve }) : null,
+      setItem: async () => {}, removeItem: async () => {},
+    }),
+  }
+  const dispose = render(() => createComponent(PlatformProvider, {
+    value: platform,
+    get children() {
+      return createComponent(ServerProvider, {
+        defaultServer: ServerConnection.key(conn), servers: [conn], disableHealthCheck: true,
+        get children() {
+          return createComponent(ServerCache, {
+            loading: "startup loading",
+            children: () => { mounts++; return "shell ready" },
+          })
+        },
+      })
+    },
+  }), root)
+  try {
+    await Bun.sleep(0)
+    expect(root.textContent).toBe("startup loading")
+    expect(mounts).toBe(0)
+    release?.(null)
+    await Bun.sleep(0)
+    expect(root.textContent).toBe("shell ready")
+    expect(mounts).toBe(1)
+  } finally { dispose() }
+})
+
 for (const healthy of [true, false])
   browserTest(`cached messages and paired sidebar render before network (healthy=${healthy})`, async () => {
     const conn: ServerConnection.Tunnel = {
@@ -22,7 +114,7 @@ for (const healthy of [true, false])
       http: { url: `http://127.0.0.1:${healthy ? 48111 : 48112}`, username: "fixture", password: "fixture" },
     }
     const key = ServerConnection.key(conn)
-    const [connections, setConnections] = createStore({ list: [conn] })
+    const [connections, setConnections] = createSignal<ServerConnection.Any[]>([conn])
     const identity = `${key}:${conn.cacheKey}`
     const cache = serverDisplayCache(key, conn)!
     cache.directories.set("/cached", {
@@ -118,7 +210,7 @@ for (const healthy of [true, false])
             return createComponent(ServerProvider, {
               defaultServer: key,
               get servers() {
-                return connections.list
+                return connections()
               },
               get children() {
                 server = useServer()
@@ -180,6 +272,12 @@ for (const healthy of [true, false])
       expect(root.textContent).toContain("Cached message visible sidebar:/cached update:pending")
       expect(server?.projects.last()).toBe("/cached")
       expect(sidebarRequests).toEqual([])
+      const healthRequests = requests.length
+      const node = root.firstChild
+      setConnections([{ ...conn, http: { ...conn.http } }])
+      await Bun.sleep(20)
+      expect(root.firstChild === node).toBe(true)
+      expect(requests).toHaveLength(healthRequests)
       health?.(Response.json({ healthy, version: "fixture" }))
       await Bun.sleep(20)
       expect(sidebarRequests.some((url) => url.endsWith("/__haolab/projects"))).toBe(healthy)
@@ -193,7 +291,7 @@ for (const healthy of [true, false])
         cacheKey: "c".repeat(64),
         http: { ...conn.http, url: "http://127.0.0.1:48113" },
       }
-      setConnections("list", [conn, other])
+      setConnections([conn, other])
       server?.setActive(ServerConnection.key(other))
       await Bun.sleep(20)
       expect(root.textContent).not.toContain("Cached message visible")
@@ -201,7 +299,7 @@ for (const healthy of [true, false])
       server?.setActive(key)
       await Bun.sleep(20)
       expect(root.textContent).toContain("Cached message visible sidebar:/cached")
-      setConnections("list", [{ ...conn, cacheKey: "b".repeat(64), http: { ...conn.http, password: "rotated" } }])
+      setConnections([{ ...conn, cacheKey: "b".repeat(64), http: { ...conn.http, password: "rotated" } }])
       await Bun.sleep(20)
       expect(server?.projects.list()).toEqual([])
       expect(server?.projects.last()).toBeUndefined()

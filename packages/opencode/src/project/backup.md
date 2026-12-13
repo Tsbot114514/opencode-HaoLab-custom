@@ -5,6 +5,37 @@ synchronization system. Device A exports a package to the chosen server filesyst
 location. Device B can apply it directly in merge mode or optionally inspect it first
 to discover an identity-matched target. Destructive replacement remains explicit.
 
+## Direct Desktop Transfer
+
+In Manager, choose **项目迁移包 > 同步到其他服务器**. Select a project on the
+current server, another configured server, and an absolute destination on that
+server with an existing parent. Stop agents and writers at both ends first. Only
+send to a trusted server: files such as `.env` and conversation history can be
+sensitive. Both servers must be upgraded and password-protected. The client accepts
+HTTPS or loopback connections (including the paired desktop bridge).
+
+This is a one-way, user-initiated merge, not live replication. The client relays a
+full ZIP in 2 MiB blocks, without forwarding credentials between peers. The limit
+is 10 GiB per archive; existing package and individual entry limits also apply.
+Each server stages a private temporary ZIP under its own data directory. A running
+server expires idle transfers after 15 minutes. An abrupt process exit can leave
+temporary `.project-transfer-*` directories. No source deletion or automatic
+replacement is performed. Target-only and newer items are retained. Before applying,
+the target checks SHA-256, requests full verification and creates a safety backup
+for an existing project. If the merge response is lost, check the destination before
+starting another transfer.
+
+The authenticated `/project/transfer` endpoints use `POST /open` for each peer,
+`GET /chunk` and `PUT /chunk` with a peer-specific `x-opencode-transfer` header and
+byte `offset`, `POST /merge` on the target only and `POST /close` for cleanup.
+The original server-side ZIP workflow below remains available separately.
+
+For individual files, use the remote **All files** tree. Uploads create new files
+in the selected folder, never overwrite, and support selecting multiple files.
+`GET` and `PUT /file/transfer` support up to 16 MiB per file and reject hidden
+paths, reserved configuration files and directory aliases. This narrower file
+transfer policy does not filter the contents of project migration packages.
+
 ## HTTP Contract
 
 `POST /project/backup?directory=<source>` accepts `{ "path": "<absolute ZIP path>" }`

@@ -11,9 +11,11 @@ import * as Stream from "effect/Stream"
 import { formatPatch, structuredPatch } from "diff"
 import fuzzysort from "fuzzysort"
 import ignore from "ignore"
+import { constants } from "node:fs"
+import fs from "node:fs/promises"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
-import { containsPath } from "../project/instance-context"
+import { containsPath, type InstanceContext } from "../project/instance-context"
 import * as Log from "@opencode-ai/core/util/log"
 import { Protected } from "./protected"
 import { Ripgrep } from "./ripgrep"
@@ -65,6 +67,60 @@ export const Content = Schema.Struct({
   mimeType: Schema.optional(Schema.String),
 }).annotate({ identifier: "FileContent" })
 export type Content = DeepMutable<Schema.Schema.Type<typeof Content>>
+
+const pptxLimit = 16 * 1024 * 1024
+
+async function workspacePath(full: string, ctx: InstanceContext): Promise<string> {
+  const denied = new Error("Access denied: path escapes project directory")
+  if (!containsPath(full, ctx)) throw denied
+  // A new file may have missing parents. Check its nearest existing ancestor, including dangling links.
+  const target = await fs.realpath(full).catch(async (error) => {
+    if (error.code !== "ENOENT" || path.dirname(full) === full) throw error
+    if (await fs.lstat(full).catch(() => undefined)) throw denied
+    return path.join(await workspacePath(path.dirname(full), ctx), path.basename(full))
+  })
+  if (target === full) return target
+  const roots = await Promise.all(
+    [...new Set([ctx.directory, ...(ctx.worktree === "/" ? [] : [ctx.worktree])])].map((root) => fs.realpath(root)),
+  )
+  const inside = roots.some((root) => {
+    const rel = path.relative(root, target)
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+  })
+  if (!inside) throw denied
+  return target
+}
+
+async function readPptx(target: string): Promise<Content> {
+  const empty = { type: "binary" as const, content: "" }
+  const stat = await fs.lstat(target, { bigint: true }).catch(() => undefined)
+  if (!stat?.isFile() || stat.size > pptxLimit) return empty
+  const file = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const opened = await file.stat({ bigint: true })
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino || (await fs.realpath(target)) !== target) {
+      throw new Error("Access denied: path escapes project directory")
+    }
+    if (!opened.isFile() || opened.size > pptxLimit) return empty
+    // One sentinel byte detects growth without an unbounded read or a partial preview.
+    const bytes = Buffer.alloc(Number(opened.size) + 1)
+    let used = 0
+    while (used < bytes.length) {
+      const { bytesRead } = await file.read(bytes, used, bytes.length - used, used)
+      if (!bytesRead) break
+      used += bytesRead
+    }
+    if (used !== Number(opened.size)) return empty
+    return {
+      type: "binary",
+      encoding: "base64",
+      mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      content: bytes.toString("base64", 0, used),
+    }
+  } finally {
+    await file.close()
+  }
+}
 
 export const Editable = Schema.Struct({
   content: Schema.String,
@@ -525,11 +581,9 @@ export const layer = Layer.effect(
     const read: Interface["read"] = Effect.fn("File.read")(function* (file: string) {
       using _ = log.time("read", { file })
       const ctx = yield* InstanceState.context
-      const full = path.join(ctx.directory, file)
+      const full = yield* Effect.promise(() => workspacePath(path.join(ctx.directory, file), ctx))
 
-      if (!containsPath(full, ctx)) {
-        throw new Error("Access denied: path escapes project directory")
-      }
+      if (path.extname(file).toLowerCase() === ".pptx") return yield* Effect.promise(() => readPptx(full))
 
       if (isImageByExtension(file)) {
         const exists = yield* appFs.existsSafe(full)
@@ -593,8 +647,7 @@ export const layer = Layer.effect(
 
     const readEditable: Interface["readEditable"] = Effect.fn("File.readEditable")(function* (file: string) {
       const ctx = yield* InstanceState.context
-      const full = path.join(ctx.directory, file)
-      if (!containsPath(full, ctx)) throw new Error("Access denied: path escapes project directory")
+      const full = yield* Effect.promise(() => workspacePath(path.join(ctx.directory, file), ctx))
 
       const source = (yield* appFs.existsSafe(full))
         ? yield* Bom.readFile(appFs, full).pipe(Effect.orDie)
@@ -607,8 +660,7 @@ export const layer = Layer.effect(
 
     const writeEditable: Interface["writeEditable"] = Effect.fn("File.writeEditable")(function* (input) {
       const ctx = yield* InstanceState.context
-      const full = path.join(ctx.directory, input.path)
-      if (!containsPath(full, ctx)) throw new Error("Access denied: path escapes project directory")
+      const full = yield* Effect.promise(() => workspacePath(path.join(ctx.directory, input.path), ctx))
 
       return yield* withFileLock(
         full,
@@ -647,11 +699,9 @@ export const layer = Layer.effect(
       }
 
       const resolved = dir ? path.join(ctx.directory, dir) : ctx.directory
-      if (!containsPath(resolved, ctx)) {
-        throw new Error("Access denied: path escapes project directory")
-      }
+      const canonical = yield* Effect.promise(() => workspacePath(resolved, ctx))
 
-      const entries = yield* appFs.readDirectoryEntries(resolved).pipe(Effect.orElseSucceed(() => []))
+      const entries = yield* appFs.readDirectoryEntries(canonical).pipe(Effect.orElseSucceed(() => []))
 
       const nodes: Node[] = []
       for (const entry of entries) {

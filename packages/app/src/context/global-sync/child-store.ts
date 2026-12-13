@@ -27,6 +27,7 @@ export function createChildStoreManager(input: {
   onBootstrap: (directory: string) => void
   onDispose: (directory: string, store: Store<State>) => void
   displayCache?: DisplayCache
+  details?: (directory: DirectoryKey) => boolean
   translate: (key: string, vars?: Record<string, string | number>) => string
   queryOptions: QueryOptionsApi
   global: {
@@ -35,6 +36,7 @@ export function createChildStoreManager(input: {
 }) {
   const mobile = typeof window !== "undefined" && (window as Window & { __HAOLAB_MOBILE__?: boolean }).__HAOLAB_MOBILE__ === true
   const children: Record<string, [Store<State>, SetStoreFunction<State>]> = {}
+  const directories = new Map<string, string>()
   const vcsCache = new Map<string, VcsCache>()
   const metaCache = new Map<string, MetaCache>()
   const iconCache = new Map<string, IconCache>()
@@ -119,6 +121,7 @@ export function createChildStoreManager(input: {
       disposers.delete(key)
     }
     input.onDispose(key, children[key][0])
+    directories.delete(key)
     delete children[key]
     return true
   }
@@ -177,14 +180,16 @@ export function createChildStoreManager(input: {
           const initialMeta = meta[0].value
           const initialIcon = icon[0].value
           const restored = restoreDirectory(input.displayCache, key)
+          const details = () => input.details?.(key) ?? true
+          const available = <T extends { enabled: boolean }>(query: T) => ({ ...query, enabled: details() && query.enabled })
 
           // Disabled-to-enabled transitions replace result proxies; keep reads on the reactive array.
           const queries = useQueries(() => ({
             queries: [
-              input.queryOptions.path(key),
-              input.queryOptions.mcp(key),
-              input.queryOptions.lsp(key),
-              input.queryOptions.providers(key),
+              available(input.queryOptions.path(key)),
+              available(input.queryOptions.mcp(key)),
+              available(input.queryOptions.lsp(key)),
+              available(input.queryOptions.providers(key)),
             ],
           }))
 
@@ -193,7 +198,7 @@ export function createChildStoreManager(input: {
             projectMeta: initialMeta,
             icon: initialIcon,
             get provider_ready() {
-              return !queries[3].isLoading
+              return details() && !queries[3].isLoading
             },
             get provider() {
               const EMPTY = { all: new Map(), connected: [], default: {} }
@@ -204,7 +209,7 @@ export function createChildStoreManager(input: {
             config: {},
             get path() {
               if (queries[0].isLoading || !queries[0].data)
-                return { state: "", data: "", config: "", worktree: "", directory: mobile ? directory : "", home: "" }
+                return { state: "", data: "", config: "", worktree: "", directory: mobile || input.details ? directory : "", home: "" }
               return queries[0].data
             },
             status: "complete" as const,
@@ -222,13 +227,13 @@ export function createChildStoreManager(input: {
             permission: {},
             question: {},
             get mcp_ready() {
-              return !queries[1].isLoading
+              return details() && !queries[1].isLoading
             },
             get mcp() {
               return queries[1].isLoading ? {} : (queries[1].data ?? {})
             },
             get lsp_ready() {
-              return !queries[2].isLoading
+              return details() && !queries[2].isLoading
             },
             get lsp() {
               return queries[2].isLoading ? [] : (queries[2].data ?? [])
@@ -240,6 +245,7 @@ export function createChildStoreManager(input: {
             part_text_accum_delta: {},
           })
           children[key] = child
+          directories.set(key, directory)
           disposers.set(key, dispose)
 
           const onPersistedInit = (init: Promise<string> | string | null, run: () => void) => {
@@ -326,6 +332,7 @@ export function createChildStoreManager(input: {
 
   return {
     children,
+    directories,
     ensureChild,
     child,
     peek,

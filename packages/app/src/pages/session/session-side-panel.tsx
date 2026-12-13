@@ -20,6 +20,7 @@ import { useFile, type SelectedLineRange } from "@/context/file"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { usePlatform } from "@/context/platform"
+import { useServer } from "@/context/server"
 import { useSettings } from "@/context/settings"
 import { useSync } from "@/context/sync"
 import { createFileTabListSync } from "@/pages/session/file-tab-scroll"
@@ -41,6 +42,7 @@ export function SessionSidePanel(props: {
   empty: () => string
   hasReview: () => boolean
   reviewCount: () => number
+  reviewNotice: () => string | undefined
   reviewPanel: () => JSX.Element
   activeDiff?: string
   focusReviewDiff: (path: string) => void
@@ -49,6 +51,7 @@ export function SessionSidePanel(props: {
 }) {
   const layout = useLayout()
   const platform = usePlatform()
+  const server = useServer()
   const settings = useSettings()
   const sync = useSync()
   const file = useFile()
@@ -130,11 +133,11 @@ export function SessionSidePanel(props: {
 
   const openTab = createOpenSessionFileTab({
     normalizeTab,
-    openTab: tabs().open,
+    openTab: (tab) => tabs().open(tab),
     pathFromTab: file.pathFromTab,
     loadFile: file.load,
     openReviewPanel,
-    setActive: tabs().setActive,
+    setActive: (tab) => tabs().setActive(tab),
   })
 
   const tabState = createSessionTabs({
@@ -387,7 +390,7 @@ export function SessionSidePanel(props: {
                   >
                     <Tabs.List>
                       <Tabs.Trigger value="changes" class="flex-1" classes={{ button: "w-full" }}>
-                        {props.reviewCount()}{" "}
+                        <Show when={props.diffsReady()}>{props.reviewCount()} </Show>
                         {language.t(
                           props.reviewCount() === 1 ? "session.review.change.one" : "session.review.change.other",
                         )}
@@ -397,6 +400,9 @@ export function SessionSidePanel(props: {
                       </Tabs.Trigger>
                     </Tabs.List>
                     <Tabs.Content value="changes" class="bg-background-stronger px-3 py-0">
+                      <Show when={props.reviewNotice()}>
+                        {(notice) => <div class="py-2 text-12-regular text-text-weak">{notice()}</div>}
+                      </Show>
                       <Switch>
                         <Match when={props.hasReview() || !props.diffsReady()}>
                           <Show
@@ -423,14 +429,18 @@ export function SessionSidePanel(props: {
                     </Tabs.Content>
                     <Tabs.Content value="all" class="bg-background-stronger px-3 py-0">
                       <Switch>
-                        <Match when={nofiles()}>{empty(language.t("session.files.empty"))}</Match>
+                        <Match when={nofiles() && server.isLocal()}>{empty(language.t("session.files.empty"))}</Match>
                         <Match when={true}>
                           <FileTree
                             path=""
                             class="pt-3"
                             modified={diffFiles()}
                             kinds={kinds()}
-                            onFileClick={(node) => openTab(file.tab(node.path))}
+                            active={fileOpen() && fileTreeTab() === "all" ? file.tree.revealed() : undefined}
+                            onFileClick={(node) => {
+                              file.tree.clearReveal()
+                              openTab(file.tab(node.path))
+                            }}
                           />
                         </Match>
                       </Switch>

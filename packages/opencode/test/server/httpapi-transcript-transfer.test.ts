@@ -4,6 +4,7 @@ import { ConfigProvider, Context, Effect, Layer, Option, Schema, Scope } from "e
 import { HttpRouter, HttpServer } from "effect/unstable/http"
 import http from "node:http"
 import { gunzipSync } from "node:zlib"
+import { fileURLToPath } from "node:url"
 import { eq, sql } from "drizzle-orm"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
@@ -245,7 +246,7 @@ const browser = Effect.fn("TranscriptTransfer.browser")(function* (input: {
           "./e2e/mobile-transcript-transfer.fixture.ts",
         ],
         {
-          cwd: new URL("../../../app", import.meta.url).pathname,
+          cwd: fileURLToPath(new URL("../../../app", import.meta.url)),
           env: { ...process.env, OPENCODE_TRANSFER_FIXTURE: JSON.stringify({ ...input, authorization }) },
           stdout: "pipe",
           stderr: "pipe",

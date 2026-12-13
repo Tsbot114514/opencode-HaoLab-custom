@@ -1,5 +1,5 @@
 import type { ServerConnection } from "@/context/server"
-import { authTokenFromCredentials } from "./server"
+import { authTokenFromCredentials, transferEndpoint } from "./server"
 
 type Connection = { server: ServerConnection.HttpBase; fetch?: typeof fetch; directory: string; path: string }
 type Snapshot = { filesUpdatedAt: number | null; sessionsUpdatedAt: number | null; files: number; sessions: number }
@@ -58,11 +58,15 @@ export async function transferProject(
           ...(input.previewToken ? { previewToken: input.previewToken } : {}),
         },
   )
+  return projectResult(data, input.mode)
+}
+
+function projectResult(data: unknown, mode: "backup" | "restore") {
   if (!record(data) || !count(data.sessions) || !count(data.files) || !strings(data.warnings)) {
     throw new Error("服务器返回了无效的迁移结果。")
   }
-  const target = input.mode === "backup" ? data.path : data.directory
-  const safetyPath = input.mode === "restore" ? data.safetyPath : null
+  const target = mode === "backup" ? data.path : data.directory
+  const safetyPath = mode === "restore" ? data.safetyPath : null
   if (!absolute(target) || (safetyPath !== null && !absolute(safetyPath))) {
     throw new Error("服务器返回了无效的目标或安全备份路径。")
   }
@@ -73,9 +77,121 @@ export async function transferProject(
     warnings: data.warnings,
     safetyPath,
   }
-  if (input.mode === "backup") return { ...result, skippedSessions: 0, skippedFiles: 0 }
+  if (mode === "backup") return { ...result, skippedSessions: 0, skippedFiles: 0 }
   if (!count(data.skippedSessions) || !count(data.skippedFiles)) throw new Error("服务器返回了无效的迁移结果。")
   return { ...result, skippedSessions: data.skippedSessions, skippedFiles: data.skippedFiles }
+}
+
+export async function syncProject(input: {
+  source: ServerConnection.HttpBase
+  target: ServerConnection.HttpBase
+  directory: string
+  destination: string
+  fetch?: (request: Request) => Promise<Response>
+  signal?: AbortSignal
+  progress?: (message: string) => void
+}) {
+  if (!absolute(input.directory) || !absolute(input.destination)) throw new Error("请填写两端的项目绝对路径。")
+  const endpoints = [transferEndpoint(input.source), transferEndpoint(input.target)] as const
+  if (endpoints[0].base === endpoints[1].base) throw new Error("请选择另一台服务器。")
+
+  const peer = (side: 0 | 1) => {
+    const endpoint = endpoints[side]
+    let id = ""
+    async function request(action: string, payload?: object, offset?: number, bytes?: Uint8Array<ArrayBuffer>) {
+      const url = new URL(`${endpoint.base}/project/transfer/${action}`)
+      if (side === 0) url.searchParams.set("directory", input.directory)
+      const headers = new Headers({ authorization: endpoint.authorization })
+      if (offset !== undefined) {
+        url.searchParams.set("offset", String(offset))
+        headers.set("x-opencode-transfer", id)
+      }
+      if (payload || bytes) headers.set("content-type", bytes ? "application/octet-stream" : "application/json")
+      const timeout = AbortSignal.timeout(action === "close" ? 5000 : action === "chunk" ? 120_000 : 900_000)
+      const response = await (input.fetch ?? fetch)(
+        new Request(url, {
+          method: bytes ? "PUT" : payload ? "POST" : "GET",
+          headers,
+          body: bytes ?? JSON.stringify(payload),
+          redirect: "error",
+          cache: "no-store",
+          credentials: "omit",
+          signal: input.signal && action !== "close" ? AbortSignal.any([input.signal, timeout]) : timeout,
+        }),
+      )
+      if (response.ok) return response
+      const error: unknown = await response.json().catch(() => undefined)
+      const message =
+        record(error) && text(error.message) ? error.message : `HTTP ${response.status}，请确认两端版本支持直接同步。`
+      throw new Error(`${side === 0 ? "源" : "目标"}服务器：${message}`)
+    }
+    return {
+      async open(payload: object) {
+        const data: unknown = await (await request("open", payload)).json().catch(() => undefined)
+        if (
+          !record(data) ||
+          !text(data.id) ||
+          !/^[a-f0-9-]{36}$/.test(data.id) ||
+          !count(data.size) ||
+          !data.size ||
+          data.size > 10 * 1024 ** 3 ||
+          !text(data.sha256) ||
+          !/^[a-f0-9]{64}$/.test(data.sha256) ||
+          data.block !== 2 * 1024 ** 2
+        )
+          throw new Error("迁移协议不匹配，请检查两端服务器版本。")
+        id = data.id
+        return { size: data.size, sha256: data.sha256, block: data.block }
+      },
+      request,
+      async merge() {
+        const result = await request("merge", { id, directory: input.destination })
+        return projectResult(await result.json(), "restore")
+      },
+      async close() {
+        if (id) await request("close", { id })
+      },
+    }
+  }
+  const source = peer(0)
+  const target = peer(1)
+  try {
+    input.progress?.("正在导出项目与会话…")
+    const archive = await source.open({ role: "source" })
+    const receiving = await target.open({ role: "target", sha256: archive.sha256, size: archive.size })
+    if (receiving.size !== archive.size || receiving.sha256 !== archive.sha256)
+      throw new Error("目标端迁移信息不匹配。")
+    for (let offset = 0; offset < archive.size; offset += archive.block) {
+      const response = await source.request("chunk", undefined, offset)
+      const size = Math.min(archive.block, archive.size - offset)
+      if (response.headers.get("content-type") !== "application/octet-stream" || !response.body)
+        throw new Error("无效的迁移数据。")
+      const bytes = new Uint8Array(size)
+      const reader = response.body.getReader()
+      let used = 0
+      try {
+        while (true) {
+          const part = await reader.read()
+          if (part.done) break
+          if (used + part.value.length > size) throw new Error("迁移数据超出预期大小。")
+          bytes.set(part.value, used)
+          used += part.value.length
+        }
+      } finally {
+        await reader.cancel()
+      }
+      if (used !== size) throw new Error("迁移数据不完整，已停止。")
+      if ((await target.request("chunk", undefined, offset, bytes)).status !== 204)
+        throw new Error("目标端未确认接收。")
+      input.progress?.(`已传输 ${Math.floor((100 * (offset + size)) / archive.size)}%`)
+    }
+    input.progress?.("正在校验、备份并增量合并，请勿关闭…")
+    return await target.merge().catch((error) => {
+      throw new Error(`${error instanceof Error ? error.message : String(error)} 请先核对目标端状态，不要盲目重试。`)
+    })
+  } finally {
+    await Promise.allSettled([source.close(), target.close()])
+  }
 }
 
 export function parseProjectPreview(data: unknown): ProjectPreview {

@@ -129,6 +129,23 @@ const addCompactionPart = Effect.fn("Test.addCompactionPart")(function* (
 })
 
 describe("MessageV2.page", () => {
+  it.instance("pages by bytes without skipping or splitting oversized messages", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        const ids = yield* fill(sessionID, 5)
+        const all = yield* MessageV2.page({ sessionID, limit: 20 })
+        const maxBytes = Buffer.byteLength(JSON.stringify(all.items.slice(-2)))
+        const page = yield* MessageV2.page({ sessionID, limit: 20, maxBytes })
+        expect(page.items).toEqual(all.items.slice(-2))
+        const single = yield* MessageV2.page({ sessionID, before: page.cursor!, limit: 20, maxBytes: 1 })
+        expect(single.items).toEqual(all.items.slice(2, 3))
+        const end = yield* MessageV2.page({ sessionID, before: single.cursor!, limit: 20 })
+        expect(end.cursor).toBeUndefined()
+        expect([...end.items, ...single.items, ...page.items].map((item) => item.info.id)).toEqual(ids)
+      }),
+    ),
+  )
+
   it.instance("returns page result", () =>
     withSession(({ sessionID }) =>
       Effect.gen(function* () {

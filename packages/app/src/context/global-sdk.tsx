@@ -23,7 +23,8 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
     const abort = new AbortController()
     const [recovery, setRecovery] = createStore({ epoch: 0, reachable: server.connection.state() === "connected" })
     const available = () => !mobile || (recovery.reachable && server.connection.active() && server.connection.state() !== "offline")
-    const reads = mobile || server.current?.type === "tunnel"
+    const remoteStream = mobile || server.current?.type === "tunnel"
+    const reads = remoteStream
       ? createMobileReadTransport(platform.fetch ?? globalThis.fetch, available, 10_000, !mobile)
       : undefined
     let connection = untrack(() => ({ revision: server.connection.revision(), blocked: !server.connection.active() || server.connection.state() === "offline" }))
@@ -49,7 +50,7 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
 
     const eventSdk = createSdkForServer({
       signal: abort.signal,
-      fetch: mobile ? Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+      fetch: remoteStream ? Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         return abortable(request.signal, () => (eventFetch ?? globalThis.fetch)(request))
       }, { preconnect: eventFetch?.preconnect ?? globalThis.fetch.preconnect }) : eventFetch,
@@ -123,24 +124,26 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
     let attempt: AbortController | undefined
     let run: Promise<void> | undefined
     let started = false
-    // Mobile permits three missed ten-second protocol heartbeats, including comment frames.
-    const HEARTBEAT_TIMEOUT_MS = mobile ? 30_000 : 15_000
+    // Allow three ten-second heartbeats across remote links, including SSE comments.
+    const HEARTBEAT_TIMEOUT_MS = remoteStream ? 30_000 : 15_000
     let streamRevision = 0
     let failures = 0
     let wake: (() => void) | undefined
-    const pause = (ms: number) => mobile ? new Promise<void>((resolve) => {
+    const pause = (ms: number) => remoteStream ? new Promise<void>((resolve) => {
       const done = () => { clearTimeout(timer); wake = undefined; resolve() }
       const timer = setTimeout(done, ms)
       wake = done
     }) : wait(ms)
     let lastEventAt = Date.now()
     let heartbeat: ReturnType<typeof setTimeout> | undefined
+    const checkHeartbeat = () => {
+      const remaining = HEARTBEAT_TIMEOUT_MS - (Date.now() - lastEventAt)
+      if (remaining <= 0) return attempt?.abort()
+      heartbeat = setTimeout(checkHeartbeat, remaining)
+    }
     const resetHeartbeat = () => {
       lastEventAt = Date.now()
-      if (heartbeat) clearTimeout(heartbeat)
-      heartbeat = setTimeout(() => {
-        attempt?.abort()
-      }, HEARTBEAT_TIMEOUT_MS)
+      if (!heartbeat) heartbeat = setTimeout(checkHeartbeat, HEARTBEAT_TIMEOUT_MS)
     }
     const clearHeartbeat = () => {
       if (!heartbeat) return
@@ -168,13 +171,13 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
           }
           abort.signal.addEventListener("abort", onAbort)
           // Bound header acquisition too; the generated stream starts fetching on iteration.
-          if (mobile) resetHeartbeat()
+          if (remoteStream) resetHeartbeat()
           try {
             const events = await eventSdk.global.event({
               signal: attempt.signal,
-              sseDefaultRetryDelay: mobile ? 1000 : undefined,
-              sseMaxRetryAttempts: mobile ? 0 : undefined,
-              onSseEvent: mobile ? (frame) => {
+              sseDefaultRetryDelay: remoteStream ? 1000 : undefined,
+              sseMaxRetryAttempts: remoteStream ? 0 : undefined,
+              onSseEvent: remoteStream ? (frame) => {
                 if (controller.signal.aborted) return
                 resetHeartbeat()
                 const handshake = frame.data !== null && typeof frame.data === "object" && "payload" in frame.data &&
@@ -196,7 +199,7 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
             resetHeartbeat()
             for await (const event of events.stream) {
               if (attempt.signal.aborted) break
-              resetHeartbeat()
+              if (!remoteStream) resetHeartbeat()
               streamErrorLogged = false
               const directory = event.directory ?? "global"
               if (event.payload.type === "sync") {
@@ -241,8 +244,8 @@ export const { use: useGlobalSDK, provider: GlobalSDKProvider } = createSimpleCo
           }
 
           if (abort.signal.aborted || !started) return
-          if (mobile && revision !== streamRevision) continue
-          const delay = mobile ? Math.min(1000 * 2 ** Math.min(failures++, 5), 30_000) * (0.75 + Math.random() * 0.25) : RECONNECT_DELAY_MS
+          if (remoteStream && revision !== streamRevision) continue
+          const delay = remoteStream ? Math.min(1000 * 2 ** Math.min(failures++, 5), 30_000) * (0.75 + Math.random() * 0.25) : RECONNECT_DELAY_MS
           await pause(delay)
         }
       })().finally(() => {

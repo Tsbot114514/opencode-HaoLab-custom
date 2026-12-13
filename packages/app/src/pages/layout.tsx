@@ -672,7 +672,7 @@ export default function Layout(props: ParentProps) {
     running: number
   }
 
-  const prefetchChunk = 200
+  const prefetchChunk = 20
   const prefetchConcurrency = 2
   const prefetchPendingLimit = 10
   const span = 4
@@ -847,7 +847,7 @@ export default function Layout(props: ParentProps) {
   }
 
   const prefetchSession = (session: Session, priority: "high" | "low" = "low") => {
-    if (mobileWebView) return
+    if (mobileWebView || platform.platform === "desktop") return
     const directory = session.directory
     if (!directory) return
 
@@ -1373,13 +1373,19 @@ export default function Layout(props: ParentProps) {
 
     const fetched = latestRootSession(
       await Promise.all(
-        dirs.map(async (item) => ({
-          path: { directory: item },
-          session: await globalSDK.client.session
-            .list({ directory: item })
-            .then((x) => x.data ?? [])
-            .catch(() => []),
-        })),
+        dirs.map(async (item) => {
+          if (server.current?.type === "tunnel") {
+            await globalSync.project.loadSessions(item)
+            return globalSync.child(item, { bootstrap: false })[0]
+          }
+          return {
+            path: { directory: item },
+            session: await globalSDK.client.session
+              .list({ directory: item })
+              .then((x) => x.data ?? [])
+              .catch(() => []),
+          }
+        }),
       ),
       Date.now(),
     )

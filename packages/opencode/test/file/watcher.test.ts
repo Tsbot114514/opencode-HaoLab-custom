@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import path from "path"
 import { realpath } from "fs/promises"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
@@ -12,6 +12,23 @@ import { Git } from "../../src/git"
 
 // Native @parcel/watcher bindings aren't reliably available in CI (missing on Linux, flaky on Windows)
 const describeWatcher = FileWatcher.hasNativeBinding() && !process.env.CI ? describe : describe.skip
+
+describe("watcher binding selection", () => {
+  test("supports source execution without an OPENCODE_LIBC define", () => {
+    expect(FileWatcher.bindingName("linux", "x64")).toMatch(/^@parcel\/watcher-linux-x64-(glibc|musl)$/)
+  })
+
+  test("preserves compiled glibc and musl targets", () => {
+    expect(FileWatcher.bindingName("linux", "x64", "glibc")).toBe("@parcel/watcher-linux-x64-glibc")
+    expect(FileWatcher.bindingName("linux", "arm64", "musl")).toBe("@parcel/watcher-linux-arm64-musl")
+    expect(FileWatcher.bindingName("win32", "x64")).toBe("@parcel/watcher-win32-x64")
+    expect(FileWatcher.bindingName("darwin", "arm64")).toBe("@parcel/watcher-darwin-arm64")
+  })
+
+  test.skipIf(process.platform !== "linux")("loads the installed Linux native binding without build defines", () => {
+    expect(FileWatcher.hasNativeBinding()).toBe(true)
+  })
+})
 
 // ---------------------------------------------------------------------------
 // Helpers

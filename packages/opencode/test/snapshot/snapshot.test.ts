@@ -2,6 +2,9 @@ import { afterEach, expect } from "bun:test"
 import { $ } from "bun"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
+import { Global } from "@opencode-ai/core/global"
+import { Hash } from "@opencode-ai/core/util/hash"
+import * as InstanceState from "@/effect/instance-state"
 import fs from "fs/promises"
 import path from "path"
 import { Effect, Fiber, Layer } from "effect"
@@ -93,6 +96,60 @@ const withGitConfigGlobal = <A, E, R>(config: string, self: Effect.Effect<A, E, 
         else delete process.env.GIT_CONFIG_GLOBAL
       }),
   )
+
+it.instance(
+  "pauses without removing a snapshot lock and resumes after its owner releases it",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const ctx = yield* InstanceState.context
+      const lock = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree), "index.lock")
+      yield* write(lock, "owned")
+      yield* write(`${tmp.path}/a.txt`, "changed")
+      expect(yield* snapshot.track()).toBeUndefined()
+      expect((yield* snapshot.patch(before)).files).toEqual([])
+      expect(yield* snapshot.diff(before)).toBe("")
+      expect(yield* readText(lock)).toBe("owned")
+      yield* rm(lock)
+      const after = yield* snapshot.track()
+      expect(after).toBeTruthy()
+      expect(after).not.toBe(before)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "rejects oversized snapshots instead of recording a partial tree",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* mkdirp(`${tmp.path}/runs`)
+      yield* Effect.forEach(
+        Array.from({ length: 2049 }, (_, i) => i),
+        (i) => write(`${tmp.path}/runs/${i}.txt`, "data"),
+        { concurrency: 8 },
+      )
+      expect(yield* snapshot.track()).toBeUndefined()
+      yield* rm(`${tmp.path}/runs`)
+      yield* write(`${tmp.path}/b.txt`, "edit during cooldown")
+      expect((yield* snapshot.patch(before)).files).toEqual([])
+      expect(yield* snapshot.track()).toBeUndefined()
+    }),
+  ),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "keeps existing files when a snapshot tree cannot be read",
+  withTrackedSnapshot(({ tmp, snapshot }) =>
+    Effect.gen(function* () {
+      const file = fwd(tmp.path, "a.txt")
+      yield* snapshot.revert([{ hash: "bad-tree", files: [file] }])
+      expect(yield* readText(file)).toBe(tmp.extra.aContent)
+    }),
+  ),
+  { git: true },
+)
 
 it.instance(
   "tracks deleted files correctly",

@@ -17,7 +17,15 @@ import { runDesktopMenuAction } from "./desktop-menu-actions"
 import { getStore } from "./store"
 import { allowDisplayCacheKey, validStoreName } from "./display-cache-authorization"
 import { createTranscriptAuthority } from "./transcript-cache"
-import { getPinchZoomEnabled, setPinchZoomEnabled, setTitlebar, updateTitlebar } from "./windows"
+import { getPinchZoomEnabled, isRendererUrl, setPinchZoomEnabled, setTitlebar, updateTitlebar } from "./windows"
+import { openDownloadedFile, workspaceFileAction } from "./document-actions"
+
+function documentWindow(event: IpcMainInvokeEvent) {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || event.senderFrame !== event.sender.mainFrame || !isRendererUrl(event.senderFrame?.url))
+    throw new Error("Invalid document action sender")
+  return win
+}
 
 const pickerFilters = (ext?: string[]) => {
   if (!ext || ext.length === 0) return undefined
@@ -265,8 +273,29 @@ export function registerIpcHandlers(deps: Deps) {
 
   ipcMain.handle("open-link", (_event: IpcMainInvokeEvent, url: string) => shell.openExternal(url))
 
+  ipcMain.handle("workspace-file-action", (event, input) => {
+    documentWindow(event)
+    return workspaceFileAction(input, shell)
+  })
+  ipcMain.handle("open-downloaded-file", (event, input) => {
+    const win = documentWindow(event)
+    return openDownloadedFile(input, shell, async (name, extension) => {
+      const result = await dialog.showSaveDialog(win, {
+        title: "Save and open a new document",
+        buttonLabel: "Save and Open",
+        defaultPath: name,
+        filters: pickerFilters([extension]),
+      })
+      if (!result.canceled) return result.filePath
+    })
+  })
+
   ipcMain.handle("open-path", async (_event: IpcMainInvokeEvent, path: string, app?: string) => {
-    if (!app) return shell.openPath(path)
+    if (!app) {
+      const error = await shell.openPath(path)
+      if (error) throw new Error(error)
+      return
+    }
     await new Promise<void>((resolve, reject) => {
       const [cmd, args] =
         process.platform === "darwin" ? (["open", ["-a", app, path]] as const) : ([app, [path]] as const)

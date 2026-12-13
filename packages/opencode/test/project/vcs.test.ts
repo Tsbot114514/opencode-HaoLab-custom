@@ -229,6 +229,37 @@ describe("Vcs diff", () => {
   )
 
   it.instance(
+    "bounds large previews, prioritizes tracked patches and shares only in-flight reads",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const file = path.join(test.directory, "z-tracked.txt")
+        yield* write(file, "before\n")
+        yield* git(test.directory, ["add", "z-tracked.txt"])
+        yield* git(test.directory, ["commit", "--no-gpg-sign", "-m", "seed"])
+        yield* write(file, "after\n")
+        yield* Effect.forEach(Array.from({ length: 510 }, (_, i) => i),
+          (i) => write(path.join(test.directory, "runs", `${i}.txt`), "output\n"),
+          { concurrency: 8 },
+        )
+        const vcs = yield* init()
+        const [diff, shared, status] = yield* Effect.all([vcs.diff("git"), vcs.diff("git"), vcs.status()], {
+          concurrency: 3,
+        })
+        expect(shared).toBe(diff)
+        expect(diff).toHaveLength(500)
+        expect(status).toHaveLength(500)
+        expect(status.every((item) => item.limited)).toBe(true)
+        expect(diff.find((item) => item.file === "z-tracked.txt")?.patch).toContain("+after")
+        expect(diff.filter((item) => item.status === "added").every((item) => item.limited && item.patch === "" && !item.additions)).toBe(true)
+        yield* write(file, "latest\n")
+        expect((yield* vcs.diff("git")).find((item) => item.file === "z-tracked.txt")?.patch).toContain("+latest")
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
     "diff('git') handles special filenames",
     () =>
       Effect.gen(function* () {

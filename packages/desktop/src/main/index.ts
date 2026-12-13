@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, rmSync } from "node:fs"
 import * as http from "node:http"
 import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
@@ -18,6 +18,8 @@ import { registerIpcHandlers, sendDeepLinks, sendMenuCommand, sendSqliteMigratio
 import { exportDebugLogs, initCrashReporter, initLogging, startNetLog, write as writeLog } from "./logging"
 import { parseMarkdown } from "./markdown"
 import { RemoteHelper } from "./remote-helper"
+import { sidecarPaths } from "./state-paths"
+import { writeSidecarConnection } from "./sidecar-connection"
 import { createMenu } from "./menu"
 import { applyHaolabDataConfig, deleteDefaultHaolabData, getHaolabDataLocation, migrateHaolabData } from "./haolab-data"
 import {
@@ -57,6 +59,7 @@ const jsCallStackFeature = "DocumentPolicyIncludeJSCallStacksInCrashReports"
 let logger: ReturnType<typeof initLogging>
 let mainWindow: BrowserWindow | null = null
 let server: SidecarListener | null = null
+let sidecarStopping: Promise<void> | undefined
 
 const initEmitter = new EventEmitter()
 let initStep: InitStep = { phase: "server_waiting" }
@@ -75,7 +78,7 @@ function useEnvProxy() {
 function emitDeepLinks(urls: string[]) {
   if (urls.length === 0) return
   pendingDeepLinks.push(...urls)
-  if (mainWindow) sendDeepLinks(mainWindow, urls)
+  if (mainWindow && !mainWindow.isDestroyed()) sendDeepLinks(mainWindow, urls)
 }
 
 function setInitStep(step: InitStep) {
@@ -84,11 +87,17 @@ function setInitStep(step: InitStep) {
   initEmitter.emit("step", step)
 }
 
-async function killSidecar() {
-  if (!server) return
+function killSidecar() {
+  if (sidecarStopping) return sidecarStopping
+  if (!server) return Promise.resolve()
   const current = server
   server = null
-  await current.stop()
+  sidecarStopping = Promise.resolve()
+    .then(() => current.stop())
+    .finally(() => {
+      sidecarStopping = undefined
+    })
+  return sidecarStopping
 }
 
 function ensureLoopbackNoProxy() {
@@ -174,15 +183,43 @@ const main = Effect.gen(function* () {
 
   preferAppEnv(app.getPath("userData"))
 
+  let initialized = false
+  let quitting = false
+  let overlay: BrowserWindow | null = null
+  const activateMainWindow = () => {
+    if (!initialized || quitting) return
+    const win =
+      (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null) ??
+      BrowserWindow.getAllWindows().find((win) => win !== overlay && !win.isDestroyed())
+    if (!win) {
+      mainWindow = createMainWindow()
+      return
+    }
+    mainWindow = win
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  }
+
+  app.on("browser-window-created", (_event, win) => {
+    win.once("closed", () => {
+      if (mainWindow === win) mainWindow = null
+      if (overlay === win) overlay = null
+    })
+  })
+  app.on("activate", activateMainWindow)
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit()
+  })
+
+  emitDeepLinks(process.argv.filter((arg) => arg.startsWith("opencode://")))
+
   app.on("second-instance", (_event: Event, argv: string[]) => {
+    activateMainWindow()
     const urls = argv.filter((arg: string) => arg.startsWith("opencode://"))
     if (urls.length) {
       logger.log("deep link received via second-instance", { urls })
       emitDeepLinks(urls)
-    }
-    if (mainWindow) {
-      mainWindow.show()
-      mainWindow.focus()
     }
   })
 
@@ -190,14 +227,6 @@ const main = Effect.gen(function* () {
     event.preventDefault()
     logger.log("deep link received via open-url", { url })
     emitDeepLinks([url])
-  })
-
-  app.on("before-quit", () => {
-    void killSidecar()
-  })
-
-  app.on("will-quit", () => {
-    void killSidecar()
   })
 
   app.on("child-process-gone", (_event, details) => {
@@ -228,7 +257,21 @@ const main = Effect.gen(function* () {
     remote.setSidecar(await Effect.runPromise(Deferred.await(serverReady)))
     return action()
   }
-  app.on("before-quit", () => remote.stop())
+  let shutdownComplete = false
+  app.on("before-quit", (event) => {
+    if (shutdownComplete) return
+    event.preventDefault()
+    if (quitting) return
+    quitting = true
+    void Promise.resolve()
+      .then(() => remote.stop())
+      .finally(() => killSidecar())
+      .catch((error) => logger.error("failed to stop desktop services", error))
+      .finally(() => {
+        shutdownComplete = true
+        app.quit()
+      })
+  })
 
   registerIpcHandlers({
     killSidecar: () => killSidecar(),
@@ -318,7 +361,6 @@ const main = Effect.gen(function* () {
     const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".local", "share")
     return !existsSync(join(base, "opencode", "opencode.db"))
   })()
-  let overlay: BrowserWindow | null = null
 
   const port = yield* Effect.gen(function* () {
     const fromEnv = process.env.OPENCODE_PORT
@@ -346,11 +388,9 @@ const main = Effect.gen(function* () {
   const hostname = "127.0.0.1"
   const url = `http://${hostname}:${port}`
   const password = randomUUID()
-  mkdirSync(app.getPath("userData"), { recursive: true })
-  writeFileSync(
-    join(app.getPath("userData"), "sidecar.json"),
-    JSON.stringify({ url, username: "opencode", password }, undefined, 2),
-  )
+  const paths = sidecarPaths(app.getPath("userData"))
+  mkdirSync(paths.stateHome, { recursive: true })
+  writeSidecarConnection(paths.discovery, { url, username: "opencode", password })
 
   const loadingTask = yield* Effect.gen(function* () {
     logger.log("sidecar connection started", { url })
@@ -413,7 +453,8 @@ const main = Effect.gen(function* () {
 
   if (overlay) yield* Deferred.await(loadingComplete)
 
-  mainWindow = createMainWindow()
+  initialized = true
+  activateMainWindow()
   if (mainWindow) {
     createMenu({
       trigger: (id) => {

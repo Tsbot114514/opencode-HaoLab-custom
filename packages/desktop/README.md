@@ -62,6 +62,16 @@ HaoLab-OpenCode-win-x64.exe.blockmap
 
 Local packaging may emit `HaoLab OpenCode-win-x64.exe`; align filenames with `latest.yml` before testing or uploading release assets.
 
+## HaoLab Linux Build
+
+The Ubuntu 22.04 amd64 candidate is built natively on Ubuntu 22.04, not by
+repackaging the Windows installer. Use the `.deb` for installation and keep
+the portable archive as an alternative. End users do not need system Bun,
+Node, or Go to run the packaged desktop.
+
+Build requirements, Linux-specific fixes, test coverage, and current updater
+limitations are documented in [Linux Ubuntu 22.04](docs/linux-ubuntu-22.04.md).
+
 ## Startup Preference
 
 HaoLab builds default to the manager page. Users can switch the startup target in the manager UI between:

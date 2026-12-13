@@ -179,6 +179,23 @@ describe("file/index Filesystem patterns", () => {
   })
 
   describe("read() - binary content", () => {
+    it.instance("returns PPTX bytes with the presentation MIME type, but no partial payload above 16 MiB", () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const target = path.join(directory, "slides.PPTX")
+        const bytes = Buffer.from([0, 255, 80, 75])
+        yield* Effect.promise(() => fs.writeFile(target, bytes))
+        expect(yield* read("slides.PPTX")).toEqual({
+          type: "binary",
+          encoding: "base64",
+          mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          content: bytes.toString("base64"),
+        })
+        yield* Effect.promise(() => fs.truncate(target, 16 * 1024 * 1024 + 1))
+        expect(yield* read("slides.PPTX")).toEqual({ type: "binary", content: "" })
+      }),
+    )
+
     it.instance("reads binary file via Filesystem.readArrayBuffer()", () =>
       Effect.gen(function* () {
         const test = yield* TestInstance

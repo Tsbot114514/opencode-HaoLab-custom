@@ -11,6 +11,25 @@ const log = Log.create({ service: "vcs" })
 const PATCH_CONTEXT_LINES = 2_147_483_647
 const MAX_PATCH_BYTES = 10_000_000
 const MAX_TOTAL_PATCH_BYTES = 10_000_000
+const MAX_PREVIEW_FILES = 500
+const MAX_INDIVIDUAL_FILES = 32
+
+// Preserve Git's tracked-first ordering when selecting the preview, not when displaying it.
+const preview = (list: Git.Item[]) => list.slice(0, MAX_PREVIEW_FILES).sort((a, b) => a.file.localeCompare(b.file))
+
+// Share work only while a preview is running. Retaining the last 10 MB per open project adds up.
+function sharePreview<Args extends [] | [Mode], A>(read: (...args: Args) => Effect.Effect<A>) {
+  const pending = new Map<string, Effect.Effect<A>>()
+  return Effect.fnUntraced(function* (...args: Args) {
+    const ctx = yield* InstanceState.context
+    const key = `${args[0]}:${ctx.directory}`
+    const current = pending.get(key)
+    if (current) return yield* current
+    const next = yield* Effect.cached(read(...args).pipe(Effect.ensuring(Effect.sync(() => pending.delete(key)))))
+    pending.set(key, next)
+    return yield* next
+  })
+}
 
 const emptyPatch = (file: string) => formatPatch(structuredPatch(file, file, "", "", "", "", { context: 0 }))
 
@@ -133,22 +152,6 @@ const totalPatch = (file: string, patch: string, total: number) => {
   return { patch: emptyPatch(file), capped: true }
 }
 
-const patchForItem = Effect.fnUntraced(function* (
-  git: Git.Interface,
-  cwd: string,
-  ref: string | undefined,
-  item: Git.Item,
-  batch: { patches: Map<string, string>; capped: boolean },
-  capped: boolean,
-) {
-  if (capped) return emptyPatch(item.file)
-
-  const batched = batch.patches.get(item.file)
-  if (batched !== undefined) return batched
-  if (item.code !== "??" && batch.capped) return emptyPatch(item.file)
-  return yield* nativePatch(git, cwd, ref, item)
-})
-
 const files = Effect.fnUntraced(function* (
   git: Git.Interface,
   cwd: string,
@@ -160,14 +163,21 @@ const files = Effect.fnUntraced(function* (
   const next: FileDiff[] = []
   let total = 0
   let capped = false
+  const limited = list.length > MAX_PREVIEW_FILES
+  let remaining = limited ? 0 : MAX_INDIVIDUAL_FILES
 
-  for (const item of list.toSorted((a, b) => a.file.localeCompare(b.file))) {
-    const stat = map.get(item.file) ?? (item.status === "added" ? yield* git.statUntracked(cwd, item.file) : undefined)
-    const patch = yield* patchForItem(git, cwd, ref, item, batch, capped)
-    const result: { patch: string; capped: boolean } = capped
-      ? { patch, capped: true }
-      : totalPatch(item.file, patch, total)
-    capped = capped || result.capped
+  for (const item of preview(list)) {
+    const batched = batch.patches.get(item.file)
+    // A numstat is a separate git.exe too. After the budget, return names without spawning more processes.
+    if (capped || (batched === undefined && (remaining === 0 || (item.code !== "??" && batch.capped)))) {
+      next.push({ file: item.file, status: item.status, patch: "", additions: 0, deletions: 0, ...map.get(item.file), limited: true })
+      continue
+    }
+    if (batched === undefined) remaining--
+    const stat = map.get(item.file) ?? (item.code === "??" || !ref ? yield* git.statUntracked(cwd, item.file) : undefined)
+    const patch = batched ?? (yield* nativePatch(git, cwd, ref, item))
+    const result = totalPatch(item.file, patch, total)
+    capped = result.capped
     if (!capped) {
       total += Buffer.byteLength(result.patch)
       capped = total >= MAX_TOTAL_PATCH_BYTES
@@ -178,6 +188,7 @@ const files = Effect.fnUntraced(function* (
       additions: stat?.additions ?? 0,
       deletions: stat?.deletions ?? 0,
       status: item.status,
+      ...(limited || result.capped ? { limited: true } : {}),
     })
   }
 
@@ -185,24 +196,25 @@ const files = Effect.fnUntraced(function* (
 })
 
 const diffAgainstRef = Effect.fnUntraced(function* (git: Git.Interface, cwd: string, ref: string) {
-  const [list, stats, extra] = yield* Effect.all([git.diff(cwd, ref), git.stats(cwd, ref), git.status(cwd)], {
-    concurrency: 3,
-  })
+  const [list, stats, extra] = yield* Effect.all(
+    [git.diff(cwd, ref), git.stats(cwd, ref), git.status(cwd, MAX_PREVIEW_FILES + 1)],
+    { concurrency: 3 },
+  )
   return yield* files(
     git,
     cwd,
     ref,
     merge(
-      list,
+      list.slice(0, MAX_PREVIEW_FILES + 1),
       extra.filter((item) => item.code === "??"),
     ),
     nums(stats),
-    yield* batchPatches(git, cwd, ref, list),
+    list.length > MAX_PREVIEW_FILES ? emptyBatch() : yield* batchPatches(git, cwd, ref, list),
   )
 })
 
 const track = Effect.fnUntraced(function* (git: Git.Interface, cwd: string, ref: string | undefined) {
-  if (!ref) return yield* files(git, cwd, ref, yield* git.status(cwd), new Map(), emptyBatch())
+  if (!ref) return yield* files(git, cwd, ref, yield* git.status(cwd, MAX_PREVIEW_FILES + 1), new Map(), emptyBatch())
   return yield* diffAgainstRef(git, cwd, ref)
 })
 
@@ -226,6 +238,7 @@ export type Info = Schema.Schema.Type<typeof Info>
 
 export const FileDiff = Schema.Struct({
   file: Schema.String,
+  limited: Schema.optional(Schema.Boolean),
   // Mirrors Snapshot.FileDiff (see #26574). The current producer always
   // populates patch, but loosening matches the sibling schema so a
   // future code path that omits it can't crash /instance/vcs/diff.
@@ -238,6 +251,7 @@ export type FileDiff = Schema.Schema.Type<typeof FileDiff>
 
 export const FileStatus = Schema.Struct({
   file: Schema.String,
+  limited: Schema.optional(Schema.Boolean),
   additions: Schema.Finite,
   deletions: Schema.Finite,
   status: Schema.Literals(["added", "deleted", "modified"]),
@@ -327,32 +341,36 @@ export const layer: Layer.Layer<Service, never, Git.Service | Bus.Service> = Lay
       defaultBranch: Effect.fn("Vcs.defaultBranch")(function* () {
         return yield* InstanceState.use(state, (x) => x.root?.name)
       }),
-      status: Effect.fn("Vcs.status")(function* () {
+      status: sharePreview(Effect.fn("Vcs.status")(function* () {
         const ctx = yield* InstanceState.context
         if (ctx.project.vcs !== "git") return []
         const ref = (yield* git.hasHead(ctx.directory)) ? "HEAD" : undefined
         const [list, stats] = yield* Effect.all(
-          [git.status(ctx.directory), ref ? git.stats(ctx.directory, ref) : Effect.succeed([])],
+          [git.status(ctx.directory, MAX_PREVIEW_FILES + 1), ref ? git.stats(ctx.directory, ref) : Effect.succeed([])],
           { concurrency: 2 },
         )
         const map = nums(stats)
+        const limited = list.length > MAX_PREVIEW_FILES
+        let remaining = limited ? 0 : MAX_INDIVIDUAL_FILES
         return yield* Effect.forEach(
-          list.toSorted((a, b) => a.file.localeCompare(b.file)),
+          preview(list),
           (item) =>
             Effect.gen(function* () {
-              const stat =
-                map.get(item.file) ??
-                (item.status === "added" ? yield* git.statUntracked(ctx.worktree, item.file) : undefined)
+              const missing = !map.has(item.file) && item.status === "added"
+              const skip = missing && remaining === 0
+              if (missing && !skip) remaining--
+              const stat = missing && !skip ? yield* git.statUntracked(ctx.directory, item.file) : map.get(item.file)
               return {
                 file: item.file,
+                ...(skip || limited ? { limited: true } : {}),
                 additions: stat?.additions ?? 0,
                 deletions: stat?.deletions ?? 0,
                 status: item.status,
               } satisfies FileStatus
             }),
         )
-      }),
-      diff: Effect.fn("Vcs.diff")(function* (mode: Mode) {
+      })),
+      diff: sharePreview(Effect.fn("Vcs.diff")(function* (mode: Mode) {
         const value = yield* InstanceState.get(state)
         const ctx = yield* InstanceState.context
         if (ctx.project.vcs !== "git") return []
@@ -365,7 +383,7 @@ export const layer: Layer.Layer<Service, never, Git.Service | Bus.Service> = Lay
         const ref = yield* git.mergeBase(ctx.directory, value.root.ref)
         if (!ref) return []
         return yield* diffAgainstRef(git, ctx.directory, ref)
-      }),
+      })),
       diffRaw: Effect.fn("Vcs.diffRaw")(function* () {
         const ctx = yield* InstanceState.context
         if (ctx.project.vcs !== "git") return ""

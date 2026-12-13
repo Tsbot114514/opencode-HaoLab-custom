@@ -1221,8 +1221,19 @@ export const layer = Layer.effect(
         permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
       }
       if (permissions.length > 0) {
-        session.permission = permissions
-        yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
+        // Task resumption supplies tool toggles, not a replacement for the child's scoped rules.
+        const existing = session.permission ?? []
+        const rules = session.parentID
+          ? permissions.filter((rule) => {
+              if (rule.action !== "deny") return false
+              const last = existing.findLast((item) => item.permission === rule.permission || item.permission === "*")
+              return last?.pattern !== "*" || last.action !== "deny"
+            })
+          : permissions
+        if (rules.length) {
+          session.permission = session.parentID ? [...existing, ...rules] : rules
+          yield* sessions.setPermission({ sessionID: session.id, permission: session.permission })
+        }
       }
 
       if (input.noReply === true) return message

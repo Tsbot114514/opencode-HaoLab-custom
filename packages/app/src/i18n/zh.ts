@@ -536,6 +536,8 @@ export const dict = {
   "session.review.change.one": "更改",
   "session.review.change.other": "更改",
   "session.review.loadingChanges": "正在加载更改...",
+  "session.review.limited": "仅预览部分变更，部分文件只显示名称。",
+  "session.review.loadFailed": "无法加载 Git 变更，请重新打开变更面板重试。",
   "session.review.empty": "此会话暂无更改",
   "session.review.noVcs": "未检测到 Git 版本控制系统，无法显示更改",
   "session.review.noSnapshot": "配置中已禁用快照跟踪，因此会话更改不可用",

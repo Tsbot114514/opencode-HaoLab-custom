@@ -737,6 +737,22 @@ describe.each([
     cache.dispose()
   })
 
+  test("bridge failure preserves the last transcript and cursor without rejecting sync", async () => {
+    const cache = createTranscriptCache(disk().storage, scope)
+    const mounted = fixture(cache, async (request) =>
+      new URL(request.url).pathname.endsWith("snapshot")
+        ? Response.json(snapshot(), { headers })
+        : new Response("remote unavailable", { status: 502 }),
+    )
+    await mounted.context.session.sync(sessionID, { force: true })
+    await mounted.context.session.sync(sessionID, { force: true })
+    expect(mounted.context.session.error(sessionID)).toContain("502")
+    expect(cache.feedEntry(directory, sessionID)?.syncCursor).toBe("opaque-0")
+    expect(mounted.store.message[sessionID]).toHaveLength(20)
+    mounted.dispose()
+    cache.dispose()
+  })
+
   test("oversized feed bodies reject finitely without checkpointing and publish an actionable sync error", async () => {
     const cache = createTranscriptCache(disk().storage, scope)
     let canceled = false

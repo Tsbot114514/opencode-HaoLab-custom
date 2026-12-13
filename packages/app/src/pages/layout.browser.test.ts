@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { createComponent, type Component } from "solid-js"
+import { createComponent, getOwner, runWithOwner, type Component } from "solid-js"
 import { insert, isServer, render } from "solid-js/web"
 import type { BaseRouterProps } from "@solidjs/router"
 import { PlatformProvider, type Platform } from "../context/platform"
@@ -12,6 +12,7 @@ const browserTest = isServer ? test.skip : test
 for (const scenario of ["held", "candidate", "transcript", "disk-transcript", "failed"] as const)
   browserTest(`actual classic layout restores cached sidebar during autoselection (${scenario})`, async () => {
     const { AppBaseProviders, AppInterface } = await import("../app")
+    const { useGlobalSync } = await import("../context/global-sync")
     const sentry = await import("@sentry/solid")
     const capture = spyOn(sentry, "captureException").mockImplementation(() => "fixture")
     const { MemoryRouter, Route, useLocation } = await import("@solidjs/router")
@@ -123,6 +124,9 @@ for (const scenario of ["held", "candidate", "transcript", "disk-transcript", "f
     await fixture.ready
     const transcriptReads: string[] = []
     const requests: string[] = []
+    let activate: (() => void) | undefined
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+    const handshake = () => stream?.enqueue(new TextEncoder().encode('data: {"payload":{"type":"server.connected","properties":{}}}\n\n'))
     let release: ((response: Response) => void) | undefined
     const platform: Platform = {
       platform: "desktop",
@@ -158,6 +162,11 @@ for (const scenario of ["held", "candidate", "transcript", "disk-transcript", "f
         async (input: RequestInfo | URL) => {
           const url = new URL(input instanceof Request ? input.url : String(input))
           requests.push(url.pathname)
+          if (url.pathname === "/global/event" && scenario === "candidate") {
+            return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; handshake() } }), {
+              headers: { "content-type": "text/event-stream" },
+            })
+          }
           if (url.pathname === "/session/ses_remembered")
             return new Promise<Response>((resolve) => {
               release = resolve
@@ -186,6 +195,9 @@ for (const scenario of ["held", "candidate", "transcript", "disk-transcript", "f
           return createComponent(Route, {
             path: "*",
             component: () => {
+              const sync = useGlobalSync()
+              const owner = getOwner()
+              activate = () => runWithOwner(owner, () => sync.createDirSyncContext(directory))
               const location = useLocation()
               const body = document.createElement("div")
               insert(body, () => location.pathname)
@@ -221,6 +233,27 @@ for (const scenario of ["held", "candidate", "transcript", "disk-transcript", "f
           ?.getAttribute("aria-label"),
       ).toBe(`Cached project ${scenario}`)
       expect(capture).not.toHaveBeenCalled()
+      expect(requests).not.toContain("/mcp")
+      expect(requests).not.toContain("/lsp")
+      expect(requests.filter((path) => path === "/provider")).toHaveLength(1)
+      expect(requests.filter((path) => path === "/path")).toHaveLength(1)
+      expect(requests.filter((path) => path === "/global/health")).toHaveLength(1)
+      if (scenario === "candidate") {
+        expect(stream).toBeDefined()
+        expect(requests.filter((path) => path === "/session")).toHaveLength(1)
+        handshake()
+        await Bun.sleep(80)
+        expect(requests.filter((path) => path === "/session")).toHaveLength(2)
+        expect(requests).not.toContain("/mcp")
+        activate?.()
+        await Bun.sleep(50)
+        expect(requests.filter((path) => path === "/mcp")).toHaveLength(1)
+        expect(requests.filter((path) => path === "/lsp")).toHaveLength(1)
+        const idle = { type: "session.status", properties: { sessionID: "ses_unseen", status: { type: "idle" } } }
+        stream?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ directory, payload: idle })}\n\n`))
+        await Bun.sleep(50)
+        expect(requests.some((path) => path.includes("ses_unseen"))).toBe(false)
+      }
       if (cached) {
         if (scenario === "disk-transcript") expect(transcriptReads).toContain("ses_remembered")
         expect(requests).not.toContain("/session/ses_remembered")
@@ -235,6 +268,7 @@ for (const scenario of ["held", "candidate", "transcript", "disk-transcript", "f
             : new Response("offline", { status: 503 }),
         )
         await Bun.sleep(50)
+        expect(requests.filter((path) => path === "/session")).toHaveLength(1)
         expect(root.querySelector('[data-component="sidebar-nav-desktop"]')).not.toBeNull()
         expect(root.querySelector("main")?.textContent).toContain(
           `/${base64Encode(directory)}/session${scenario === "held" ? "/ses_remembered" : ""}`,

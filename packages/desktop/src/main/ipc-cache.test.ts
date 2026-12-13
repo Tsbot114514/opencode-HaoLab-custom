@@ -13,10 +13,10 @@ const handlers = new Map<string, (...args: unknown[]) => unknown>()
 const stores = new Map<string, Map<string, unknown>>()
 mock.module("electron", () => ({
   app: { getPath: () => directory },
-  session: {}, BrowserWindow: {}, Notification: class {}, clipboard: {}, dialog: {}, shell: {},
+  session: {}, BrowserWindow: { fromWebContents: () => ({}) }, Notification: class {}, clipboard: {}, dialog: {}, shell: {},
   ipcMain: { handle: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler), on: () => {} },
 }))
-mock.module("./windows", () => ({ getPinchZoomEnabled: () => true, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {} }))
+mock.module("./windows", () => ({ isRendererUrl: () => false, getPinchZoomEnabled: () => true, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {} }))
 mock.module("./desktop-menu-actions", () => ({ runDesktopMenuAction: () => {} }))
 mock.module("./store", () => ({
   getStore: (name = "settings") => {
@@ -41,6 +41,13 @@ const sidebar = "opencode.sidebar-display.dat"
 const transcripts = "opencode.transcripts.dat"
 const other = `tunnel.v1.${"b".repeat(64)}`
 
+test("document IPC rejects untrusted senders before processing inputs", () => {
+  registerIpcHandlers({} as Parameters<typeof registerIpcHandlers>[0])
+  for (const channel of ["workspace-file-action", "open-downloaded-file"]) {
+    expect(() => invoke(channel)).toThrow("Invalid document action sender")
+  }
+})
+
 beforeEach(() => {
   stores.clear()
   handlers.clear()
@@ -63,6 +70,50 @@ function setup(remoteStatus: () => Promise<RemoteStatus>) {
 }
 
 describe("actual desktop cache IPC", () => {
+  test("sidecar readiness restores the saved pairing and sharing without renderer interaction", async () => {
+    const { remote, run } = setup(mock(async () => status))
+    stores.set("settings", new Map([["remote.enabled", true]]))
+    const helper = remote as unknown as { restore(): Promise<void>; send(command: string): Promise<RemoteStatus> }
+    const send = spyOn(helper, "send").mockResolvedValue(status)
+    remote.setSidecar({ url: "http://127.0.0.1:1234", username: null, password: null })
+    expect(run).toHaveBeenCalledWith("status")
+    await helper.restore()
+    await remote.stop()
+    expect(send.mock.calls.map(([command]) => command)).toEqual(["sidecar", "connect", "projects", "enable"])
+    expect(send).toHaveBeenCalledWith("connect", { share: share(), resume: true })
+    expect(send).toHaveBeenCalledWith("enable", { resume: true })
+  })
+
+  test("reconnecting with the saved invitation preserves cache and does not enroll again", async () => {
+    const { remote, run, key } = setup(mock(async () => status))
+    await invoke("store-set", sidebar, key, "cached")
+    await remote.connect(share())
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run).toHaveBeenCalledWith("status")
+    expect(await invoke("store-get", sidebar, key)).toBe("cached")
+  })
+
+  test("a delayed enable cannot undo a later disable", async () => {
+    const { remote, run } = setup(mock(async () => status))
+    let finish!: (value: RemoteStatus) => void
+    run.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const pending = remote.enable()
+    await remote.disable()
+    finish(status)
+    await pending
+    expect(run.mock.calls.map(([command]) => command)).toEqual(["projects", "disable"])
+    expect(stores.get("settings")?.has("remote.enabled")).toBe(false)
+  })
+
+  test("disable clears startup intent even when the helper is unavailable", async () => {
+    const { remote, run } = setup(mock(async () => status))
+    stores.set("settings", new Map([["remote.enabled", true]]))
+    run.mockRejectedValue(new Error("helper unavailable"))
+    await expect(remote.disable()).rejects.toThrow("helper unavailable")
+    expect(stores.get("settings")?.has("remote.enabled")).toBe(false)
+    expect(existsSync(pairing)).toBe(true)
+  })
+
   test("granular IPC preserves another window's historical edit and removes an unloaded canonical message", async () => {
     const { key } = setup(mock(async () => status))
     const session = Array.from({ length: 80 }, (_, index) => ({

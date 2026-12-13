@@ -1,5 +1,6 @@
 import {
   createComponent,
+  createMemo,
   createResource,
   onCleanup,
   Show,
@@ -24,9 +25,10 @@ export function ConnectionGate(
 ) {
   const server = useServer()
   const check = useCheckServerHealth()
+  const identity = createMemo(() => serverDisplayCache(server.key, server.current))
   const [health, actions] = createResource(
-    () => server.current,
-    async (connection) => props.disableHealthCheck || (await check(connection.http)).healthy,
+    identity,
+    async () => props.disableHealthCheck || (!!server.current && (await check(server.current.http)).healthy),
   )
   // A matching snapshot permits display, not authorization or a claim that the server is online.
   const cached = () =>
@@ -57,25 +59,25 @@ export function ConnectionGate(
   })
 }
 
-export function ServerCache(props: { children: (cache: DisplayCache) => JSX.Element }) {
+export function ServerCache(props: { children: (cache: DisplayCache) => JSX.Element; loading?: JSX.Element }) {
   const server = useServer()
   const platform = usePlatform()
+  const snapshot = createMemo(() => server.ready() ? serverDisplayCache(server.key, server.current) : undefined)
   const [cache] = createResource(
-    () => server.ready() && ([server.key, server.current] as const),
-    async ([key, connection]) => {
-      const snapshot = serverDisplayCache(key, connection)
-      if (!snapshot) return
-      const diskKey = platform.platform === "desktop" ? desktopCacheKey(connection) : undefined
-      if (diskKey) await loadDesktopCache(desktopCacheStorage(platform.storage), snapshot, diskKey)
-      return snapshot
+    snapshot,
+    async (value) => {
+      const diskKey = platform.platform === "desktop" ? desktopCacheKey(server.current) : undefined
+      if (diskKey) await loadDesktopCache(desktopCacheStorage(platform.storage), value, diskKey)
+      return value
     },
   )
   return createComponent(
-    Show as Component<{ when: DisplayCache | undefined; keyed: true; children: (cache: DisplayCache) => JSX.Element }>,
+    Show as Component<{ when: DisplayCache | undefined; keyed: true; children: (cache: DisplayCache) => JSX.Element; fallback?: JSX.Element }>,
     {
       get when() {
-        return !cache.loading && cache() === serverDisplayCache(server.key, server.current) ? cache() : undefined
+        return !cache.loading && cache() === snapshot() ? cache() : undefined
       },
+      get fallback() { return props.loading },
       keyed: true,
       children: props.children,
     },

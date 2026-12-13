@@ -1,9 +1,9 @@
 import { drizzle } from "drizzle-orm/node-sqlite/driver"
 import { readFile } from "node:fs/promises"
 import * as http from "node:http"
-import * as path from "node:path"
 import * as tls from "node:tls"
 import { Agent, EnvHttpProxyAgent, setGlobalDispatcher } from "undici"
+import { sidecarPaths } from "./state-paths"
 
 type NodeHttpWithEnvProxy = typeof http & {
   setGlobalProxyFromEnv: () => void
@@ -108,7 +108,7 @@ function prepareSidecarEnv(password: string, userDataPath: string) {
   Object.assign(process.env, {
     OPENCODE_SERVER_USERNAME: "opencode",
     OPENCODE_SERVER_PASSWORD: password,
-    XDG_STATE_HOME: process.env.XDG_STATE_HOME ?? userDataPath,
+    XDG_STATE_HOME: sidecarPaths(userDataPath).stateHome,
   })
 }
 
@@ -181,7 +181,7 @@ async function usePersistedProxy(userDataPath: string) {
 async function readProxyConfig(userDataPath: string) {
   const fallback = { enabled: false, url: "" }
   try {
-    const data = JSON.parse(await readFile(path.join(userDataPath, "opencode", "proxy.json"), "utf8")) as Partial<{
+    const data = JSON.parse(await readFile(sidecarPaths(userDataPath).proxy, "utf8")) as Partial<{
       enabled: boolean
       url: string
     }>

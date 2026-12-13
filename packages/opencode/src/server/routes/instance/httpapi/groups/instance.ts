@@ -5,7 +5,7 @@ import { LSP } from "@/lsp/lsp"
 import { Vcs } from "@/project/vcs"
 import { Skill } from "@/skill"
 import { Schema } from "effect"
-import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
+import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import {
@@ -94,6 +94,7 @@ export const InstanceApi = HttpApi.make("instance")
         HttpApiEndpoint.get("vcsStatus", InstancePaths.vcsStatus, {
           query: WorkspaceRoutingQuery,
           success: described(Schema.Array(Vcs.FileStatus), "VCS status"),
+          error: HttpApiError.ServiceUnavailable,
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "vcs.status",
@@ -104,6 +105,7 @@ export const InstanceApi = HttpApi.make("instance")
         HttpApiEndpoint.get("vcsDiff", InstancePaths.vcsDiff, {
           query: VcsDiffQuery,
           success: described(Schema.Array(Vcs.FileDiff), "VCS diff"),
+          error: HttpApiError.ServiceUnavailable,
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "vcs.diff",

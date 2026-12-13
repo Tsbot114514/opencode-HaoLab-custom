@@ -67,6 +67,9 @@ export type HaolabDataDeleteResult = HaolabDataLocation & {
   deletedPath: string
 }
 
+export type WorkspaceFileAction = { directory: string; path: string; action: "open" | "reveal" }
+export type DownloadedFile = { name: string; bytes: Uint8Array }
+
 export type ElectronAPI = {
   killSidecar: () => Promise<void>
   installCli: () => Promise<string>
@@ -123,6 +126,8 @@ export type ElectronAPI = {
   saveFilePicker: (opts?: { title?: string; defaultPath?: string }) => Promise<string | null>
   openLink: (url: string) => Promise<void>
   openPath: (path: string, app?: string) => Promise<void>
+  workspaceFileAction: (input: WorkspaceFileAction) => Promise<void>
+  openDownloadedFile: (input: DownloadedFile) => Promise<void>
   readClipboardImage: () => Promise<{ buffer: ArrayBuffer; width: number; height: number } | null>
   showNotification: (title: string, body?: string) => void
   getWindowFocused: () => Promise<boolean>

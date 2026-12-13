@@ -1,10 +1,11 @@
-import { batch, createEffect, createMemo, onCleanup } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, untrack } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { showToast } from "@opencode-ai/ui/toast"
 import { useParams } from "@solidjs/router"
 import { getFilename } from "@opencode-ai/core/util/path"
 import { useSDK } from "./sdk"
+import { ServerConnection, useServer } from "./server"
 import { useSync } from "./sync"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
@@ -22,6 +23,7 @@ import {
 } from "./file/content-cache"
 import { createFileViewCache } from "./file/view-cache"
 import { createFileTreeStore } from "./file/tree-store"
+import { revealFile } from "./file/reveal"
 import { invalidateFromWatcher } from "./file/watcher"
 import {
   selectionFromLines,
@@ -54,6 +56,8 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
   gate: false,
   init: () => {
     const sdk = useSDK()
+    const server = useServer()
+    const connection = untrack(() => server.current)
     useSync()
     const params = useParams()
     const language = useLanguage()
@@ -82,6 +86,34 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
         })
       },
     })
+
+    const [revealed, setRevealed] = createSignal<string>()
+    let generation = 0
+    let disposed = false
+    const clearReveal = () => {
+      generation++
+      setRevealed(undefined)
+    }
+
+    createEffect(on([scope, () => params.id, () => server.current, () => server.key], clearReveal, { defer: true }))
+
+    const reveal = async (input: string): Promise<void> => {
+      if (!connection || server.isLocal() || !params.id) return
+      clearReveal()
+      const request = generation
+      const current = () =>
+        !disposed &&
+        request === generation &&
+        server.current === connection &&
+        server.key === ServerConnection.key(connection)
+      const target = await revealFile(tree, input, path.normalizeDir, current)
+      if (!target || !current()) return
+      batch(() => {
+        layout.fileTree.setTab("all")
+        layout.fileTree.open()
+        setRevealed(target)
+      })
+    }
 
     const evictContent = (keep?: Set<string>) => {
       evictContentLru(keep, (target) => {
@@ -145,6 +177,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
         file,
         produce((draft) => {
           draft.loading = false
+          draft.loaded = false
           draft.error = message
         }),
       )
@@ -156,7 +189,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     }
 
     const load = (input: string, options?: { force?: boolean }) => {
-      const file = path.normalize(input)
+      const file = path.normalizeFile(input)
       if (!file) return Promise.resolve()
 
       const directory = scope()
@@ -172,22 +205,22 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
       setLoading(file)
 
       const promise = sdk.client.file
-        .read({ path: file })
+        .read({ path: file }, { headers: { "x-opencode-preview": "true" } })
         .then((x) => {
-          if (scope() !== directory) return
+          if (scope() !== directory || inflight.get(key) !== promise) return
           const content = x.data
+          if (!content || typeof content.content !== "string") throw new Error(language.t("toast.file.loadFailed.title"))
           setLoaded(file, content)
 
-          if (!content) return
           touchFileContent(file, approxBytes(content))
           evictContent(new Set([file]))
         })
         .catch((e) => {
-          if (scope() !== directory) return
+          if (scope() !== directory || inflight.get(key) !== promise) return
           setLoadError(file, errorMessage(e, language.t("error.chain.unknown")))
         })
         .finally(() => {
-          inflight.delete(key)
+          if (inflight.get(key) === promise) inflight.delete(key)
         })
 
       inflight.set(key, promise)
@@ -202,7 +235,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
 
     const stop = sdk.event.listen((e) => {
       invalidateFromWatcher(e.details, {
-        normalize: path.normalize,
+        normalize: path.normalizeFile,
         hasFile: (file) => Boolean(store.file[file]),
         isOpen: (file) => tabs.all().some((tab) => path.pathFromTab(tab) === file),
         loadFile: (file) => {
@@ -217,7 +250,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     })
 
     const get = (input: string) => {
-      const file = path.normalize(input)
+      const file = path.normalizeFile(input)
       const state = store.file[file]
       const content = state?.content
       if (!content) return state
@@ -230,7 +263,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     }
 
     function withPath(input: string, action: (file: string) => unknown) {
-      return action(path.normalize(input))
+      return action(path.normalizeFile(input))
     }
     const scrollTop = (input: string) => withPath(input, (file) => view().scrollTop(file))
     const scrollLeft = (input: string) => withPath(input, (file) => view().scrollLeft(file))
@@ -241,16 +274,21 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
       withPath(input, (file) => view().setSelectedLines(file, range))
 
     onCleanup(() => {
+      disposed = true
+      inflight.clear()
       stop()
       viewCache.clear()
     })
 
     return {
       ready: () => view().ready(),
-      normalize: path.normalize,
+      normalize: path.normalizeFile,
       tab: path.tab,
       pathFromTab: path.pathFromTab,
+      reveal,
       tree: {
+        revealed,
+        clearReveal,
         list: tree.listDir,
         refresh: (input: string) => tree.listDir(input, { force: true }),
         state: tree.dirState,

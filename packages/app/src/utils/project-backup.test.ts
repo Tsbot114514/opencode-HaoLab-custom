@@ -7,6 +7,7 @@ import {
   inspectProject,
   isAbsoluteProjectPath,
   parseProjectPreview,
+  syncProject,
   transferProject,
 } from "./project-backup"
 
@@ -36,6 +37,79 @@ async function listen(handler: (request: IncomingMessage, response: ServerRespon
 }
 
 const snapshot = { files: 12, sessions: 3, filesUpdatedAt: 1000.5, sessionsUpdatedAt: 2000 }
+
+describe("direct migration", () => {
+  const input = {
+    source: { url: "http://127.0.0.1:1001", password: "one" },
+    target: { url: "https://host.invalid/api", password: "two" },
+    directory: "D:\\project #1",
+    destination: "/projects/copy",
+  }
+  for (const truncated of [false, true])
+    test(`isolates credentials and cleans both ends (truncated=${truncated})`, async () => {
+      const ids = [crypto.randomUUID(), crypto.randomUUID()]
+      const closed: string[] = []
+      let merges = 0
+      const result = syncProject({
+        ...input,
+        fetch: async (request) => {
+          const url = new URL(request.url)
+          const side = url.hostname === "127.0.0.1" ? 0 : 1
+          expect(request.headers.get("authorization")).toBe(`Basic ${btoa(side ? "opencode:two" : "opencode:one")}`)
+          expect(request.redirect).toBe("error")
+          expect(url.searchParams.get("directory")).toBe(side ? null : input.directory)
+          const id = ids[side]
+          if (url.pathname.endsWith("/open")) {
+            expect((await request.json()).role).toBe(side ? "target" : "source")
+            return Response.json({ id, size: 3, block: 2 * 1024 ** 2, sha256: "a".repeat(64) })
+          }
+          if (url.pathname.endsWith("/chunk")) {
+            expect(request.headers.get("x-opencode-transfer")).toBe(id)
+            if (!side)
+              return new Response(new Uint8Array(truncated ? 2 : 3), {
+                headers: { "content-type": "application/octet-stream" },
+              })
+            expect(request.method).toBe("PUT")
+            expect((await request.arrayBuffer()).byteLength).toBe(3)
+            return new Response(null, { status: 204 })
+          }
+          if (url.pathname.endsWith("/close")) {
+            closed.push((await request.json()).id)
+            return new Response(null, { status: 204 })
+          }
+          expect(url.pathname).toBe("/api/project/transfer/merge")
+          expect(await request.json()).toEqual({ id: ids[1], directory: input.destination })
+          merges++
+          return Response.json({
+            directory: input.destination,
+            files: 1,
+            sessions: 1,
+            skippedFiles: 2,
+            skippedSessions: 0,
+            safetyPath: null,
+            warnings: [],
+          })
+        },
+      })
+      if (truncated) await expect(result).rejects.toThrow("不完整")
+      else expect(await result).toMatchObject({ target: input.destination, sessions: 1, skippedFiles: 2 })
+      expect(merges).toBe(truncated ? 0 : 1)
+      expect(closed.sort()).toEqual(ids.sort())
+    })
+  test("rejects identical peers, unprotected and non-local cleartext endpoints before export", async () => {
+    for (const target of [input.source, { url: "https://invalid" }, { url: "http://host.invalid", password: "two" }]) {
+      await expect(
+        syncProject({
+          ...input,
+          target,
+          fetch: async () => {
+            throw new Error("unexpected request")
+          },
+        }),
+      ).rejects.toThrow(/密码|另一台/)
+    }
+  })
+})
 const preview = {
   package: { ...snapshot, name: "Project", identity: "project-identity", createdAt: 5000 },
   candidates: ["/existing"],

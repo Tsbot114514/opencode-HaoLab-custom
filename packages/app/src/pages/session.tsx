@@ -1,5 +1,9 @@
 import type { Project, UserMessage } from "@opencode-ai/sdk/v2"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
+import { WorkspaceLink } from "@opencode-ai/ui/context/workspace-link"
+import { useServer } from "@/context/server"
+import { takePreview } from "./session/handoff"
+import { createWorkspaceActions } from "./session/workspace-actions"
 import { createQuery, skipToken, useMutation, useQueryClient } from "@tanstack/solid-query"
 import {
   batch,
@@ -360,9 +364,8 @@ export default function Page() {
   createEffect(() => {
     const tab = activeFileTab()
     if (!tab) return
-
-    const path = file.pathFromTab(tab)
-    if (path) void file.load(path)
+    const state = file.get(tab)
+    if (!state?.loaded && !state?.error && !state?.loading) void file.load(tab)
   })
 
   createEffect(
@@ -486,7 +489,7 @@ export default function Page() {
   const mobileChanges = createMemo(() => !isDesktop() && store.mobileTab === "changes")
   const wantsReview = createMemo(() =>
     isDesktop()
-      ? desktopFileTreeOpen() || (desktopReviewOpen() && activeTab() === "review")
+      ? (desktopFileTreeOpen() && layout.fileTree.tab() === "changes") || (desktopReviewOpen() && activeTab() === "review")
       : store.mobileTab === "changes",
   )
   const vcsMode = createMemo<VcsMode | undefined>(() => {
@@ -496,23 +499,17 @@ export default function Page() {
     () => ["session-vcs", sdk.directory, sync.data.vcs?.branch ?? "", sync.data.vcs?.default_branch ?? ""] as const,
   )
   const vcsQuery = createQuery(() => {
-    const mode = vcsMode()
-    const enabled = wantsReview() && sync.project?.vcs === "git"
+    const mode = wantsReview() && sync.project?.vcs === "git" ? vcsMode() : undefined
 
     return {
       queryKey: [...vcsKey(), mode] as const,
-      enabled,
+      enabled: !!mode,
+      retry: false,
+      throwOnError: false,
       staleTime: Number.POSITIVE_INFINITY,
       gcTime: 60 * 1000,
       queryFn: mode
-        ? () =>
-            sdk.client.vcs
-              .diff({ mode })
-              .then((result) => list(result.data))
-              .catch((error) => {
-                console.debug("[session-review] failed to load vcs diff", { mode, error })
-                return []
-              })
+        ? ({ signal }) => sdk.client.vcs.diff({ mode }, { signal }).then((result) => list(result.data))
         : skipToken,
     }
   })
@@ -524,6 +521,11 @@ export default function Page() {
     return turnDiffs()
   }
   const reviewCount = () => reviewDiffs().length
+  const reviewNotice = createMemo(() => {
+    if (!vcsMode() || !wantsReview()) return
+    if (vcsQuery.isError) return language.t("session.review.loadFailed")
+    if (reviewDiffs().some((item) => "limited" in item && item.limited)) return language.t("session.review.limited")
+  })
   const hasReview = () => reviewCount() > 0
   const reviewReady = () => {
     if (store.changes === "git" || store.changes === "branch") return !vcsQuery.isPending
@@ -954,9 +956,28 @@ export default function Page() {
   const openReviewFile = createOpenReviewFile({
     showAllFiles,
     tabForPath: file.tab,
-    openTab: tabs().open,
-    setActive: tabs().setActive,
+    openTab: (tab) => tabs().open(tab),
+    setActive: (tab) => tabs().setActive(tab),
     loadFile: file.load,
+  })
+
+  const previewServer = useServer()
+  const workspace = createWorkspaceActions({
+    get directory() { return isDesktop() ? sdk.directory : "" },
+    open(path, selection) {
+      openReviewPanel()
+      openReviewFile(path)
+      if (selection) file.setSelectedLines(path, selection)
+    },
+    reveal: file.reveal,
+  })
+  createEffect(() => {
+    const current = previewServer.current
+    if (!current || !isDesktop() || params.id !== "ses_manager_agent" || !file.ready()) return
+    const target = takePreview(current, sdk.directory)
+    if (!target) return
+    if (target.reveal) return workspace.reveal?.(target.path)
+    workspace.open(target.path, target.selection)
   })
 
   const changesTitle = () => {
@@ -1013,6 +1034,7 @@ export default function Page() {
 
   const reviewEmpty = (input: { loadingClass: string; emptyClass: string }) => {
     if (store.changes === "git" || store.changes === "branch") {
+      if (vcsQuery.isError) return empty(language.t("session.review.loadFailed"))
       if (!reviewReady()) return <div class={input.loadingClass}>{language.t("session.review.loadingChanges")}</div>
       return empty(reviewEmptyText())
     }
@@ -1038,7 +1060,12 @@ export default function Page() {
   }) => (
     <Show when={!store.deferRender}>
       <SessionReviewTab
-        title={changesTitle()}
+        title={
+          <>
+            {changesTitle()}
+            <Show when={reviewNotice()}>{(notice) => <span class="text-12-regular text-text-weak">{notice()}</span>}</Show>
+          </>
+        }
         empty={reviewEmpty(input)}
         diffs={reviewDiffs}
         view={view}
@@ -1818,7 +1845,8 @@ export default function Page() {
               </Match>
               <Match when={params.id}>
                 <Show when={messagesReady()}>
-                  <MessageTimeline
+                  <WorkspaceLink.Provider value={workspace}>
+                   <MessageTimeline
                     actions={actions}
                     scroll={ui.scroll}
                     onResumeScroll={resumeScroll}
@@ -1850,10 +1878,11 @@ export default function Page() {
                     userMessages={historyLoader.userMessages()}
                     revertMessageID={revertMessageID()}
                     anchor={anchor}
-                    setRevealMessage={(fn) => {
-                      revealMessage = fn
-                    }}
-                  />
+                     setRevealMessage={(fn) => {
+                       revealMessage = fn
+                     }}
+                   />
+                   </WorkspaceLink.Provider>
                 </Show>
                 <Show when={offlineTranscript()}>
                   {(transcript) => (
@@ -1935,6 +1964,7 @@ export default function Page() {
           </Show>
         </div>
 
+        <WorkspaceLink.Provider value={workspace}>
         <SessionSidePanel
           canReview={canReview}
           diffs={reviewDiffs}
@@ -1942,12 +1972,14 @@ export default function Page() {
           empty={reviewEmptyText}
           hasReview={hasReview}
           reviewCount={reviewCount}
+          reviewNotice={reviewNotice}
           reviewPanel={reviewPanel}
           activeDiff={tree.activeDiff}
           focusReviewDiff={focusReviewDiff}
           reviewSnap={ui.reviewSnap}
           size={size}
         />
+        </WorkspaceLink.Provider>
       </div>
 
       <TerminalPanel />

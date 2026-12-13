@@ -13,8 +13,8 @@ import { useFileComponent } from "../context/file"
 import { useI18n } from "../context/i18n"
 import { getDirectory, getFilename } from "@opencode-ai/core/util/path"
 import { checksum } from "@opencode-ai/core/util/encode"
-import { createEffect, createMemo, For, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
-import { createStore } from "solid-js/store"
+import { createEffect, createMemo, For, Match, on, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
+import { createStore, reconcile } from "solid-js/store"
 import { type FileContent, type SnapshotFileDiff, type VcsFileDiff } from "@opencode-ai/sdk/v2"
 import { PreloadMultiFileDiffResult } from "@pierre/diffs/ssr"
 import { type SelectedLineRange } from "@pierre/diffs"
@@ -23,7 +23,7 @@ import { mediaKindFromPath } from "../pierre/media"
 import { cloneSelectedLineRange, previewSelectedLines } from "../pierre/selection-bridge"
 import { createLineCommentController } from "./line-comment-annotations"
 import type { LineCommentEditorProps } from "./line-comment"
-import { normalize, text, type ViewDiff } from "./session-diff"
+import { normalize, reviewPage, text, type ViewDiff } from "./session-diff"
 
 const MAX_DIFF_CHANGED_LINES = 500
 const REVIEW_MOUNT_MARGIN = 300
@@ -68,7 +68,6 @@ type RawReviewDiff = (SnapshotFileDiff | VcsFileDiff) & {
 type ReviewDiff = ((SnapshotFileDiff & { file: string }) | VcsFileDiff) & {
   preloaded?: PreloadMultiFileDiffResult<any>
 }
-type Item = ViewDiff & { preloaded?: PreloadMultiFileDiffResult<any> }
 
 function diff(value: unknown): value is ReviewDiff {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
@@ -170,6 +169,7 @@ export const SessionReview = (props: SessionReviewProps) => {
   const anchors = new Map<string, HTMLElement>()
   const nodes = new Map<string, HTMLDivElement>()
   const [store, setStore] = createStore({
+    page: 0,
     open: [] as string[],
     visible: {} as Record<string, boolean>,
     force: {} as Record<string, boolean>,
@@ -182,9 +182,21 @@ export const SessionReview = (props: SessionReviewProps) => {
   const opened = () => store.opened
 
   const open = () => props.open ?? store.open
-  const items = createMemo<Item[]>(() =>
-    list(props.diffs).map((diff) => ({ ...normalize(diff), preloaded: diff.preloaded })),
+  const rows = createMemo(() => list(props.diffs))
+  const windowed = createMemo(() => reviewPage(rows(), store.page))
+  const pages = () => windowed().count
+  const page = () => windowed().index
+  const move = (index: number) => {
+    setStore("page", index)
+    if (scroll) scroll.scrollTop = 0
+  }
+  createEffect(
+    on([() => props.focusedComment?.file, () => props.focusedFile, rows], ([comment, file, diffs]) => {
+      const target = reviewPage(diffs, store.page, comment ?? file)
+      if (target.index !== store.page) move(target.index)
+    }),
   )
+  const items = () => windowed().items
   const files = createMemo(() => items().map((diff) => diff.file))
   const grouped = createMemo(() => {
     const next = new Map<string, SessionReviewComment[]>()
@@ -222,7 +234,7 @@ export const SessionReview = (props: SessionReviewProps) => {
     const prevKeys = Object.keys(prev)
     const nextKeys = Object.keys(next)
     if (prevKeys.length === nextKeys.length && nextKeys.every((file) => prev[file])) return
-    setStore("visible", next)
+    setStore("visible", reconcile(next))
   }
 
   const queue = () => {
@@ -261,13 +273,16 @@ export const SessionReview = (props: SessionReviewProps) => {
   })
 
   const handleChange = (next: string[]) => {
-    props.onOpenChange?.(next)
-    if (props.open === undefined) setStore("open", next)
+    const visible = new Set(files())
+    const merged = [...new Set([...open().filter((file) => !visible.has(file)), ...next])]
+    props.onOpenChange?.(merged)
+    if (props.open === undefined) setStore("open", merged)
     queue()
   }
 
+  const pageOpen = createMemo(() => files().filter((file) => open().includes(file)))
   const handleExpandOrCollapseAll = () => {
-    const next = open().length > 0 ? [] : files()
+    const next = pageOpen().length > 0 ? [] : files()
     handleChange(next)
   }
 
@@ -363,7 +378,7 @@ export const SessionReview = (props: SessionReviewProps) => {
               onClick={handleExpandOrCollapseAll}
             >
               <Switch>
-                <Match when={open().length > 0}>{i18n.t("ui.sessionReview.collapseAll")}</Match>
+                <Match when={pageOpen().length > 0}>{i18n.t("ui.sessionReview.collapseAll")}</Match>
                 <Match when={true}>{i18n.t("ui.sessionReview.expandAll")}</Match>
               </Switch>
             </Button>
@@ -372,6 +387,17 @@ export const SessionReview = (props: SessionReviewProps) => {
         </div>
       </div>
 
+      <Show when={pages() > 1}>
+        <div class="flex items-center justify-center gap-3 py-1 text-12-regular">
+          <Button size="small" variant="ghost" disabled={page() === 0} onClick={() => move(page() - 1)}>
+            {i18n.t("ui.common.back")}
+          </Button>
+          <span>{page() + 1} / {pages()}</span>
+          <Button size="small" variant="ghost" disabled={page() + 1 === pages()} onClick={() => move(page() + 1)}>
+            {i18n.t("ui.common.next")}
+          </Button>
+        </div>
+      </Show>
       <ScrollView
         data-slot="session-review-scroll"
         viewportRef={(el) => {
@@ -387,7 +413,7 @@ export const SessionReview = (props: SessionReviewProps) => {
         <div data-slot="session-review-container" class={props.classes?.container}>
           <Show when={hasDiffs()} fallback={props.empty}>
             <div class="pb-6">
-              <Accordion multiple value={open()} onChange={handleChange}>
+              <Accordion multiple value={pageOpen()} onChange={handleChange}>
                 <For each={items()}>
                   {(diff) => {
                     const file = diff.file
@@ -402,8 +428,6 @@ export const SessionReview = (props: SessionReviewProps) => {
                     const comments = createMemo(() => grouped().get(file) ?? [])
                     const commentedLines = createMemo(() => comments().map((c) => c.selection))
 
-                    const beforeText = () => text(diff, "deletions")
-                    const afterText = () => text(diff, "additions")
                     const changedLines = () => diff.additions + diff.deletions
                     const mediaKind = createMemo(() => mediaKindFromPath(file))
 
@@ -414,10 +438,11 @@ export const SessionReview = (props: SessionReviewProps) => {
                       return changedLines() > MAX_DIFF_CHANGED_LINES
                     })
 
-                    const isAdded = () =>
-                      diff.status === "added" || (beforeText().length === 0 && afterText().length > 0)
-                    const isDeleted = () =>
-                      diff.status === "deleted" || (afterText().length === 0 && beforeText().length > 0)
+                    const view = createMemo(() => (mounted() && !tooLarge() ? normalize(diff) : undefined))
+                    const before = () => "before" in diff && !!diff.before
+                    const after = () => "after" in diff && !!diff.after
+                    const isAdded = () => diff.status === "added" || (!diff.status && !before() && after())
+                    const isDeleted = () => diff.status === "deleted" || (!diff.status && before() && !after())
 
                     const selectedLines = createMemo(() => {
                       const current = selection()
@@ -455,7 +480,7 @@ export const SessionReview = (props: SessionReviewProps) => {
                           file,
                           selection,
                           comment,
-                          preview: selectionPreview(diff, selection),
+                          preview: selectionPreview(view() ?? normalize(diff), selection),
                         })
                       },
                       onUpdate: ({ id, comment, selection }) => {
@@ -464,7 +489,7 @@ export const SessionReview = (props: SessionReviewProps) => {
                           file,
                           selection,
                           comment,
-                          preview: selectionPreview(diff, selection),
+                          preview: selectionPreview(view() ?? normalize(diff), selection),
                         })
                       },
                       onDelete: (comment) => {
@@ -510,7 +535,7 @@ export const SessionReview = (props: SessionReviewProps) => {
                         data-selected={props.focusedFile === file ? "" : undefined}
                       >
                         <StickyAccordionHeader>
-                          <Accordion.Trigger disabled={!diffCanRender()} class="cursor-default">
+                          <Accordion.Trigger disabled={!diffCanRender()} class="min-w-0 cursor-default">
                             <div data-slot="session-review-trigger-content">
                               <div data-slot="session-review-file-info">
                                 <FileIcon node={{ path: file, type: "file" }} />
@@ -519,21 +544,6 @@ export const SessionReview = (props: SessionReviewProps) => {
                                     <span data-slot="session-review-directory">{`\u202A${getDirectory(file)}\u202C`}</span>
                                   </Show>
                                   <span data-slot="session-review-filename">{getFilename(file)}</span>
-                                  <Show when={props.onViewFile && diffCanRender()}>
-                                    <Tooltip value={openFileLabel()} placement="top" gutter={4}>
-                                      <button
-                                        data-slot="session-review-view-button"
-                                        type="button"
-                                        aria-label={openFileLabel()}
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          props.onViewFile?.(file)
-                                        }}
-                                      >
-                                        <Icon name="open-file" size="small" />
-                                      </button>
-                                    </Tooltip>
-                                  </Show>
                                 </div>
                               </div>
                               <div data-slot="session-review-trigger-actions">
@@ -568,6 +578,18 @@ export const SessionReview = (props: SessionReviewProps) => {
                               </div>
                             </div>
                           </Accordion.Trigger>
+                          <Show when={props.onViewFile && !isDeleted()}>
+                            <Tooltip value={openFileLabel()} placement="top" gutter={4}>
+                              <button
+                                data-slot="session-review-view-button"
+                                type="button"
+                                aria-label={openFileLabel()}
+                                onClick={() => props.onViewFile?.(file)}
+                              >
+                                <Icon name="open-file" size="small" />
+                              </button>
+                            </Tooltip>
+                          </Show>
                         </StickyAccordionHeader>
                         <Accordion.Content data-slot="session-review-accordion-content">
                           <div
@@ -609,11 +631,11 @@ export const SessionReview = (props: SessionReviewProps) => {
                                     </div>
                                   </div>
                                 </Match>
-                                <Match when={true}>
+                                <Match when={view()}>
                                   <Dynamic
                                     component={fileComponent}
                                     mode="diff"
-                                    fileDiff={diff.fileDiff}
+                                    fileDiff={view()!.fileDiff}
                                     preloadedDiff={diff.preloaded}
                                     diffStyle={diffStyle()}
                                     onRendered={() => {

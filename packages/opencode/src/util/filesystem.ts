@@ -169,7 +169,8 @@ export function overlaps(a: string, b: string) {
 }
 
 export function contains(parent: string, child: string) {
-  return !relative(parent, child).startsWith("..")
+  const rel = relative(parent, child)
+  return !isAbsolute(rel) && !rel.startsWith("..")
 }
 
 export async function findUp(

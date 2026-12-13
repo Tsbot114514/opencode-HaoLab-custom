@@ -15,6 +15,7 @@ type CommandData = {
   password?: string
   share?: string
   authKey?: string
+  resume?: boolean
   projects?: string[]
 }
 const ENABLED = "remote.enabled"
@@ -23,6 +24,7 @@ const LEGACY_PAIRING = "remote.pairing"
 
 export class RemoteHelper {
   private child?: ChildProcessWithoutNullStreams
+  private stopped = false
   private starting?: Promise<void>
   private projectTimer?: ReturnType<typeof setInterval>
   private lastProjects?: string[]
@@ -36,46 +38,58 @@ export class RemoteHelper {
   private sidecar?: ServerReadyData
   private pairingRevoked = false
   private pairingGeneration = 0
+  private sharingGeneration = 0
 
   setSidecar(data: ServerReadyData) {
-    if (this.sidecar?.url === data.url && this.sidecar.password === data.password) return
+    if (this.sidecar?.url === data.url && this.sidecar.username === data.username && this.sidecar.password === data.password) return
     this.sidecar = data
-    if (this.child)
-      void this.run("sidecar", {
-        url: data.url,
-        username: data.username ?? undefined,
-        password: data.password ?? undefined,
-      }).catch(() => undefined)
+    if (!this.child) {
+      // Restore saved roles even when no renderer has requested status yet.
+      if (getStore().get(ENABLED) === true || this.currentCacheKey()) void this.status().catch(() => undefined)
+      return
+    }
+    void this.run("sidecar", {
+      url: data.url,
+      username: data.username ?? undefined,
+      password: data.password ?? undefined,
+    }).catch(() => undefined)
   }
 
   async status() {
     return this.withCacheKey(await this.run("status"))
   }
 
-  currentCacheKey(connectionHost?: string) {
+  private savedPairing() {
     if (this.pairingRevoked) return
     try {
-      const share = readFileSync(this.pairingPath(), "utf8").trim()
-      const host = pairingHost(share)
-      if (!host) return
-      if (connectionHost !== undefined && connectionHost !== host) return
-      return createHash("sha256")
-        .update("opencode.desktop.remote-display-cache.v1\0")
-        .update(share)
-        .update("\0")
-        .update(host)
-        .digest("hex")
+      return readFileSync(this.pairingPath(), "utf8").trim()
     } catch {
       // Missing or corrupt local pairing must fail closed, without contacting the helper.
       return
     }
   }
 
+  currentCacheKey(connectionHost?: string) {
+    const share = this.savedPairing()
+    if (!share) return
+    const host = pairingHost(share)
+    if (!host || (connectionHost !== undefined && connectionHost !== host)) return
+    return createHash("sha256")
+      .update("opencode.desktop.remote-display-cache.v1\0")
+      .update(share)
+      .update("\0")
+      .update(host)
+      .digest("hex")
+  }
+
   async enable() {
+    const generation = ++this.sharingGeneration
     const projects = this.sidebarProjects()
-    await this.run("projects", { projects })
+    const snapshot = await this.run("projects", { projects })
+    if (generation !== this.sharingGeneration) return this.withCacheKey(snapshot)
     this.lastProjects = projects
     const initial = await this.run("enable")
+    if (generation !== this.sharingGeneration) return this.withCacheKey(initial)
     getStore().set(ENABLED, initial.enabled)
     this.watchProjects()
     return this.withCacheKey(await this.waitForAuth(initial))
@@ -85,22 +99,22 @@ export class RemoteHelper {
     return this.run("auth-key", { authKey: authKey.trim() }).then((status) => {
       writeFileSync(this.authKeyPath(), authKey.trim(), { mode: 0o600 })
       if (process.platform !== "win32") chmodSync(this.authKeyPath(), 0o600)
-      return status
+      return this.withCacheKey(status)
     })
   }
 
   disable() {
+    ++this.sharingGeneration
+    getStore().delete(ENABLED)
     if (this.projectTimer) clearInterval(this.projectTimer)
     this.projectTimer = undefined
-    return this.run("disable").then((status) => {
-      getStore().delete(ENABLED)
-      return status
-    })
+    return this.run("disable").then((status) => this.withCacheKey(status))
   }
 
   connect(share: string) {
     if (!share.trim()) return Promise.reject(new Error("Share is required"))
     if (!pairingHost(share.trim())) return Promise.reject(new Error("Invalid share"))
+    if (this.savedPairing() === share.trim()) return this.status()
     const generation = ++this.pairingGeneration
     this.revokePairing()
     return this.run("connect", { share: share.trim() }).then(async (initial) => {
@@ -123,6 +137,7 @@ export class RemoteHelper {
   private revokePairing() {
     this.pairingRevoked = true
     rmSync(this.pairingPath(), { force: true })
+    rmSync(join(app.getPath("userData"), "remote-helper", "client.token"), { force: true })
     getStore().delete(LEGACY_PAIRING)
     for (const name of ["opencode.sidebar-display.dat", "opencode.transcripts.dat"]) {
       const store = getStore(name)
@@ -132,10 +147,24 @@ export class RemoteHelper {
     }
   }
 
-  stop() {
+  async stop() {
+    this.stopped = true
     if (this.projectTimer) clearInterval(this.projectTimer)
     this.projectTimer = undefined
-    this.child?.kill()
+    const child = this.child
+    if (!child) return
+    // EOF runs the helper's deferred tsnet.Close even on Windows.
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill()
+        resolve()
+      }, 3000)
+      child.once("close", () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      child.stdin.end()
+    })
   }
 
   private run(command: Command, data: CommandData = {}) {
@@ -148,6 +177,7 @@ export class RemoteHelper {
   }
 
   private async start() {
+    if (this.stopped) throw new Error("Remote helper stopped")
     if (this.child) return
     if (this.starting) return this.starting
     this.starting = this.launch().finally(() => {
@@ -178,14 +208,22 @@ export class RemoteHelper {
         : "DIRECT"
     const route = proxy.split(";")[0]?.trim().match(/^(PROXY|HTTPS|SOCKS5?)\s+(\S+)$/i)
     const scheme = route?.[1].toUpperCase() === "HTTPS" ? "https" : route?.[1].startsWith("SOCKS") ? "socks5" : "http"
+    if (this.stopped) throw new Error("Remote helper stopped")
+    const env = { ...process.env }
+    // Only explicit desktop enrollment may supply credentials or force login.
+    for (const key of Object.keys(env)) {
+      if (/^(TSNET_FORCE_LOGIN|TS_AUTH_?KEY|TS_CLIENT_SECRET|TS_CLIENT_ID|TS_ID_TOKEN|TS_AUDIENCE)$/i.test(key)) delete env[key]
+    }
+    if (route) env.HTTPS_PROXY = `${scheme}://${route[2]}`
     const child = spawn(executable, ["--state-dir", directory], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      env: route ? { ...process.env, HTTPS_PROXY: `${scheme}://${route[2]}` } : process.env,
+      env,
     })
     this.child = child
     child.stdout.setEncoding("utf8")
     child.stdout.on("data", (chunk: string) => {
+      if (this.child !== child) return
       this.buffer += chunk
       for (let end = this.buffer.indexOf("\n"); end !== -1; end = this.buffer.indexOf("\n")) {
         const line = this.buffer.slice(0, end)
@@ -219,7 +257,19 @@ export class RemoteHelper {
       this.pending.clear()
     }
     child.on("error", fail)
+    child.stdin.on("error", () => {
+      child.kill()
+      fail(new Error("Remote helper input closed"))
+    })
     child.on("exit", () => fail(new Error("Remote helper exited")))
+    await this.restore().catch((error) => {
+      child.kill()
+      fail(new Error("Remote helper initialization failed"))
+      throw error
+    })
+  }
+
+  private async restore() {
     if (this.sidecar)
       await this.send("sidecar", {
         url: this.sidecar.url,
@@ -229,16 +279,15 @@ export class RemoteHelper {
     if (existsSync(this.authKeyPath())) {
       await this.send("auth-key", { authKey: readFileSync(this.authKeyPath(), "utf8").trim() })
     }
-    if (store.get(ENABLED) === true) {
+    // Let a saved invitation enroll a new node before starting the listener.
+    const pairing = this.savedPairing()
+    if (pairing && pairingHost(pairing)) await this.send("connect", { share: pairing, resume: true })
+    if (getStore().get(ENABLED) === true) {
       const projects = this.sidebarProjects()
       await this.send("projects", { projects })
       this.lastProjects = projects
-      await this.send("enable")
+      await this.send("enable", { resume: true })
       this.watchProjects()
-    }
-    if (!this.pairingRevoked && existsSync(this.pairingPath())) {
-      const pairing = readFileSync(this.pairingPath(), "utf8").trim()
-      if (pairing) await this.send("connect", { share: pairing })
     }
   }
 
@@ -269,7 +318,7 @@ export class RemoteHelper {
   }
 
   private watchProjects() {
-    if (this.projectTimer) return
+    if (this.projectTimer || this.stopped || getStore().get(ENABLED) !== true) return
     this.projectTimer = setInterval(() => {
       const projects = this.sidebarProjects()
       if (this.lastProjects?.length === projects.length && projects.every((value, index) => this.lastProjects?.[index] === value)) return
@@ -293,7 +342,7 @@ export class RemoteHelper {
 
   private send(command: Command, data: CommandData = {}) {
     const child = this.child
-    if (!child) return Promise.reject(new Error("Remote helper unavailable"))
+    if (!child || this.stopped) return Promise.reject(new Error("Remote helper unavailable"))
     const id = ++this.id
     return new Promise<RemoteStatus>((resolve, reject) => {
       const timer = setTimeout(() => {

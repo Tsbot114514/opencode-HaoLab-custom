@@ -30,6 +30,13 @@ const part = (id: string, sessionID: string, messageID: string) =>
   }) as Part
 
 describe("app session cache", () => {
+  test("large inactive sessions are evicted before reaching the count cap", () => {
+    const seen = new Set(["old", "pinned", "active"])
+    const bytes = new Map([["old", 40], ["pinned", 10], ["active", 60]])
+    expect(pickSessionCacheEvictions({ seen, bytes, budget: 48, keep: "active", preserve: ["pinned"], limit: 40 })).toEqual(["old"])
+    expect([...seen]).toEqual(["pinned", "active"])
+  })
+
   test("dropSessionCaches clears orphaned parts without message rows", () => {
     const store: {
       session_status: Record<string, SessionStatus | undefined>

@@ -196,7 +196,8 @@ function createGlobalSync(displayCache?: DisplayCache) {
   const queryClient = useQueryClient()
 
   let bootedAt = 0
-  let bootingRoot = false
+  const startedAt = Date.now()
+  let receivedHandshake = false
   let mobileReconcilePending = false
   let eventFrame: number | undefined
   let eventTimer: ReturnType<typeof setTimeout> | undefined
@@ -297,9 +298,13 @@ function createGlobalSync(displayCache?: DisplayCache) {
     return child
   }
 
+  // Sidebar rows need the directory and session summaries, not four instance queries per row.
+  const tunnel = !mobile && server.current?.type === "tunnel"
+  const [details, setDetails] = createStore<Record<string, boolean | undefined>>({})
   const children = createChildStoreManager({
     owner,
     displayCache,
+    details: tunnel ? (key) => details[key] === true : undefined,
     isBooting: (directory) => booting.has(directory),
     isLoadingSessions: (directory) => sessionLoads.has(directory),
     onBootstrap: (directory) => {
@@ -308,6 +313,7 @@ function createGlobalSync(displayCache?: DisplayCache) {
     onDispose: (directory, store) => {
       if (displayCache) captureDirectory(displayCache, directory, store)
       const key = directoryKey(directory)
+      if (tunnel) setDetails(key, undefined)
       queue.clear(key)
       pendingLoads.delete(key)
       pendingRequestRevision.delete(key)
@@ -619,6 +625,16 @@ function createGlobalSync(displayCache?: DisplayCache) {
       const cache = children.vcsCache.get(key)
       if (!cache) return
       const sdk = sdkFor(directory)
+      if (tunnel && !details[key]) {
+        await Promise.allSettled([
+          loadSessions(directory), refreshPending(directory),
+          sdk.session.status().then((result) => {
+            if (!disposed && projectSessionRevision(child[0]) === revision)
+              child[1]("session_status", reconcile(result.data ?? {}, { merge: false }))
+          }),
+        ])
+        return
+      }
       if (mobile) {
         // Mobile reconnects must not invoke the desktop bootstrap's retry/toast fanout.
         await Promise.allSettled([
@@ -686,14 +702,16 @@ function createGlobalSync(displayCache?: DisplayCache) {
     const directory = e.name
     const key = directoryKey(directory)
     const event = e.details
-    const recent = bootingRoot || Date.now() - bootedAt < 1500
 
     if (directory === "global") {
+      const recent = event.type === "server.connected" && !receivedHandshake && Date.now() - (bootedAt || startedAt) < 1500
+      if (event.type === "server.connected") receivedHandshake = true
       if (mobile && event.type === "server.connected") {
         mobileReconcilePending = true
         mobileRefresh.request()
         return
       }
+      if (event.type === "project.restored" && server.isLocal()) server.projects.open(event.properties.directory)
       for (const directory of projectRestoreDirectories(event, transcript.directories())) transcript.clearDirectory(directory)
       for (const key of projectRestoreDirectories(event, Object.keys(children.children))) {
         const contexts = [...dirSyncContexts.entries()]
@@ -748,8 +766,14 @@ function createGlobalSync(displayCache?: DisplayCache) {
         if (transcript.remote && event.type === "server.connected") transcript.revalidate()
         else transcript.invalidate()
         if (transcript.enabled) for (const context of dirSyncContexts.values()) void context.session.refresh()
-        for (const directory of Object.keys(children.children)) {
-          queue.push(directory)
+        for (const key of Object.keys(children.children)) {
+          if (tunnel) {
+            // Reads started before the gap cannot establish the new sidebar baseline.
+            sessionMeta.delete(key)
+            sessionEventRevision.set(key, (sessionEventRevision.get(key) ?? 0) + 1)
+            pendingRequestRevision.set(key, (pendingRequestRevision.get(key) ?? 0) + 1)
+          }
+          queue.push(children.directories.get(key) ?? key)
         }
       }
       openGlobalProjectEvent(event)
@@ -761,7 +785,7 @@ function createGlobalSync(displayCache?: DisplayCache) {
     const existing = children.children[key]
     if (event.type === "session.created" || event.type === "session.updated" || event.type === "session.deleted")
       sessionEventRevision.set(key, (sessionEventRevision.get(key) ?? 0) + 1)
-    if (mobile && (event.type.startsWith("permission.") || event.type.startsWith("question."))) {
+    if ((mobile || tunnel) && (event.type.startsWith("permission.") || event.type.startsWith("question."))) {
       pendingRequestRevision.set(key, (pendingRequestRevision.get(key) ?? 0) + 1)
     }
     if (!existing) {
@@ -785,6 +809,7 @@ function createGlobalSync(displayCache?: DisplayCache) {
     if (transcript.enabled && event.type === "session.status" && event.properties.status.type === "idle") {
       if (mobile && window.location.pathname.match(/\/session\/(ses_[^/]+)$/)?.[1] !== event.properties.sessionID) return
       const context = dirSyncContexts.get(directory)
+      if (tunnel && !context?.session.tracked(event.properties.sessionID)) return
       if (context) void context.session.sync(event.properties.sessionID, { force: true }).catch(() => undefined)
     }
   })
@@ -808,7 +833,7 @@ function createGlobalSync(displayCache?: DisplayCache) {
   })
 
   onMount(() => {
-    if (!mobile && displayCache?.directories.size) {
+    if (!mobile && !tunnel && displayCache?.directories.size) {
       const directories = [...displayCache.directories.keys()]
       const last = server.projects.last()
       directories.sort((a, b) => Number(b === last) - Number(a === last))
@@ -979,6 +1004,10 @@ function createGlobalSync(displayCache?: DisplayCache) {
       }
       const ctx = createDirSyncContext(globalSDK.createClient({ directory, throwOnError: true }), directory)
       dirSyncContexts.set(directory, ctx)
+      if (tunnel) {
+        setDetails(directoryKey(directory), true)
+        void untrack(() => loadSessions(directory))
+      }
       if (mobile) void refreshPending(directory)
       dirSyncContextRefCounts.set(directory, 1)
 

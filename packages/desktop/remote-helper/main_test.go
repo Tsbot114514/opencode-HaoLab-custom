@@ -20,16 +20,54 @@ import (
 
 func TestRetryPendingLogin(t *testing.T) {
 	now := time.Now()
-	for _, state := range []string{"NeedsLogin", "NoState"} {
-		if !shouldRetryLogin(state, time.Time{}, now) || !shouldRetryLogin(state, now.Add(-5*time.Second), now) {
-			t.Errorf("did not retry pending %s login", state)
-		}
-		if shouldRetryLogin(state, now.Add(-4*time.Second), now) {
-			t.Errorf("retried %s login before cooldown", state)
+	if !shouldRetryLogin("NeedsLogin", now.Add(-5*time.Second), now) || shouldRetryLogin("NeedsLogin", now.Add(-4*time.Second), now) {
+		t.Fatal("invalid login retry cooldown")
+	}
+	for _, state := range []string{"Running", "Stopped", "NoState", "Starting", "NeedsMachineAuth"} {
+		if shouldRetryLogin(state, time.Time{}, now) {
+			t.Errorf("forced login in %s", state)
 		}
 	}
-	if shouldRetryLogin("Running", time.Time{}, now) || shouldRetryLogin("Stopped", time.Time{}, now) {
-		t.Fatal("retried login outside pending state")
+}
+
+func TestRunningUnblocksRestore(t *testing.T) {
+	h := &helper{authReady: make(chan struct{})}
+	running := ipn.Running
+	h.recordLogin(ipn.Notify{State: &running})
+	select {
+	case <-h.authReady:
+	default:
+		t.Fatal("authorized startup still waiting for a browser URL")
+	}
+}
+
+func TestBridgeRestartAndRevocation(t *testing.T) {
+	dir := t.TempDir()
+	peer := &invitation{Version: 1, Host: "test.ts.net", Port: 41642, Token: strings.Repeat("ab", 32)}
+	start := func() *helper {
+		h := &helper{stateDir: dir}
+		if err := h.connect(peer); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	first := start()
+	secret := first.localSecret
+	first.close()
+	h := start()
+	defer h.close()
+	share, _ := json.Marshal(peer)
+	addr := h.bridgeAddr
+	if _, err := h.execute(command{Command: "connect", Share: string(share)}); err != nil || h.localSecret != secret || h.bridgeAddr != addr {
+		t.Fatal("restored pairing was not reusable")
+	}
+	if _, err := h.execute(command{Command: "disconnect"}); err != nil || h.status().Connection != nil || h.localSecret != "" {
+		t.Fatal("disconnect retained bridge")
+	}
+	next := start()
+	defer next.close()
+	if next.localSecret == secret {
+		t.Fatal("revoked credential survived reconnect")
 	}
 }
 
@@ -261,7 +299,7 @@ func TestBridgeCORSAndAuthentication(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden || resp.Header.Get("Access-Control-Allow-Origin") != "" {
+		if resp.StatusCode != http.StatusForbidden || resp.Header.Get("Access-Control-Allow-Origin") != "" || resp.Header.Get("Access-Control-Expose-Headers") != "" {
 			t.Errorf("allowed untrusted origin %q: %d", origin, resp.StatusCode)
 		}
 	}
@@ -291,6 +329,9 @@ func TestBridgeCORSAndAuthentication(t *testing.T) {
 		_ = resp.Body.Close()
 		if !authorized && resp.StatusCode != http.StatusUnauthorized || authorized && (resp.StatusCode != http.StatusOK || string(body) != "data: ok\n\n" || resp.Header.Get("Access-Control-Allow-Origin") != "oc://renderer") {
 			t.Errorf("request authenticated=%v: %d %q", authorized, resp.StatusCode, body)
+		}
+		if authorized && resp.Header.Get("Access-Control-Expose-Headers") != "X-Opencode-Transcript-Feed" {
+			t.Error("renderer cannot read the transcript feed marker")
 		}
 	}
 }

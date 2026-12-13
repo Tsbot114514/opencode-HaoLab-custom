@@ -1,6 +1,8 @@
 import { getFilename } from "@opencode-ai/core/util/path"
 import { Button } from "@opencode-ai/ui/button"
 import { Icon } from "@opencode-ai/ui/icon"
+import { createWorkspaceLinkMenu } from "@opencode-ai/ui/markdown"
+import { inlinePath, webLink } from "@opencode-ai/ui/markdown-link"
 import { dataUrlFromMediaValue } from "@opencode-ai/ui/pierre/media"
 import { showToast } from "@opencode-ai/ui/toast"
 import { baseKeymap } from "prosemirror-commands"
@@ -58,6 +60,7 @@ const editorPlugins = () => [
 ]
 
 export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) {
+  const links = createWorkspaceLinkMenu(() => props.path)
   const file = useFile()
   const language = useLanguage()
   const sdk = useSDK()
@@ -67,6 +70,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
     content: "",
     revision: "",
     loading: false,
+    error: "",
     saving: false,
     dirty: false,
     conflict: false,
@@ -97,7 +101,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
   const imageViews = new Map<string, Set<HTMLImageElement>>()
   const imageVersions = new WeakMap<HTMLImageElement, number>()
 
-  const key = () => `${sessionKey()}\n${file.normalize(props.path)}`
+  const key = JSON.stringify([sdk.url, sessionKey(), file.normalize(props.path)])
   const title = () => getFilename(props.path)
   const additions = createMemo(() =>
     state.revisions.filter((revision) => revision.kind === "insertion").reduce((total, revision) => total + revision.text.length, 0),
@@ -232,6 +236,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
 
   const setDocument = (content: string) => {
     if (!editor) return
+    links.close()
     editor.updateState(EditorState.create({ doc: parseMarkdown(content), plugins: editorPlugins() }))
     syncDocumentState()
   }
@@ -255,17 +260,21 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
   }
 
   const load = async (discard = false) => {
+    if (!editor || state.loading || state.saving) return
     if (discard && saveTimer) {
       clearTimeout(saveTimer)
       saveTimer = undefined
     }
-    setState("loading", true)
+    setState({ loading: true, error: "" })
     try {
       const result = await sdk.client.file.editable({ path: props.path })
+      if (!editor) return
       if (!result.data) throw new Error("File content was not returned.")
-      if (discard) drafts.delete(key())
-      apply(result.data.content, result.data.revision, discard ? undefined : drafts.get(key()))
+      apply(result.data.content, result.data.revision, discard ? undefined : drafts.get(key))
+      if (discard) drafts.delete(key)
     } catch (error) {
+      if (!editor) return
+      if (!state.revision) setState("error", formatServerError(error, language.t))
       showToast({
         variant: "error",
         title: language.t("toast.file.loadFailed.title"),
@@ -273,11 +282,12 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
       })
     } finally {
       setState("loading", false)
+      if (watcherPending) void checkWatcherUpdate()
     }
   }
 
   const save = async (silent = false) => {
-    if (!editor || state.saving || state.conflict) return
+    if (!editor || state.loading || state.error || state.saving || state.conflict) return
     const content = serializeMarkdown(editor.state.doc)
     if (content === state.persisted) return
 
@@ -289,9 +299,10 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
         content,
         expectedRevision: state.revision,
       })
+      if (!editor) return
       if (!result.data) throw new Error("Saved file content was not returned.")
       const current = serializeMarkdown(editor.state.doc)
-      drafts.delete(key())
+      drafts.delete(key)
       setState({
         persisted: content,
         content: current,
@@ -302,9 +313,11 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
       completed = true
       if (!silent) showToast({ variant: "success", title: language.t("markdownEditor.review.saved") })
     } catch (error) {
+      if (!editor) return
       const current = await sdk.client.file.editable({ path: props.path }).catch(() => undefined)
+      if (!editor) return
       if (current?.data?.content === content) {
-        drafts.delete(key())
+        drafts.delete(key)
         setState({
           persisted: content,
           content: serializeMarkdown(editor.state.doc),
@@ -332,11 +345,12 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
   }
 
   const saveCurrentVersion = async () => {
-    if (!editor || state.saving) return
+    if (!editor || state.loading || state.saving) return
     const content = serializeMarkdown(editor.state.doc)
     setState("saving", true)
     try {
       const current = await sdk.client.file.editable({ path: props.path })
+      if (!editor) return
       if (!current.data) throw new Error("File content was not returned.")
       const result = await sdk.client.file.write({
         path: props.path,
@@ -344,7 +358,8 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
         expectedRevision: current.data.revision,
       })
       if (!result.data) throw new Error("Saved file content was not returned.")
-      drafts.delete(key())
+      if (!editor) return
+      drafts.delete(key)
       setState({ persisted: content, content, revision: result.data.revision, dirty: false, conflict: false })
       showToast({ variant: "success", title: language.t("markdownEditor.review.saved") })
     } catch (error) {
@@ -368,7 +383,8 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
   }
 
   const checkWatcherUpdate = async () => {
-    if (state.saving || watcherChecking) {
+    if (!editor || state.error) return
+    if (state.loading || state.saving || watcherChecking) {
       watcherPending = true
       return
     }
@@ -377,7 +393,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
     watcherPending = false
     try {
       const result = await sdk.client.file.editable({ path: props.path })
-      if (!result.data) return
+      if (!editor || !result.data || state.loading || state.saving) return
       const action = markdownWatcherAction({
         currentRevision: state.revision,
         diskRevision: result.data.revision,
@@ -388,7 +404,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
       })
       if (action === "ignore") return
       if (action === "adopt") {
-        drafts.delete(key())
+        drafts.delete(key)
         setState({
           persisted: result.data.content,
           content: result.data.content,
@@ -520,6 +536,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
         editor.updateState(editor.state.apply(transaction))
         syncDocumentState()
         if (!transaction.docChanged) return
+        links.close()
         const content = serializeMarkdown(editor.state.doc)
         setState({ content, dirty: content !== state.persisted, activeRevision: -1 })
         queueSave()
@@ -562,6 +579,23 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
         return true
       },
       handleDOMEvents: {
+        click: (view, event) => {
+          if (!links.workspace || !(event.target instanceof Element) || event.button !== 0) return false
+          const anchor = event.target.closest<HTMLAnchorElement>("a[href]")
+          if (anchor) {
+            const href = anchor.getAttribute("href")!
+            if (webLink(href) || href.startsWith("#")) return false
+            // Never let rejected workspace paths fall through to browser navigation.
+            event.preventDefault()
+            event.stopPropagation()
+            links.click(event, anchor, href, view.dom)
+            return true
+          }
+          const code = event.target.closest<HTMLElement>("code:not(.markdown-raw-html)")
+          if (!code) return false
+          const href = inlinePath(code)
+          return !!href && links.click(event, code, href, view.dom, true)
+        },
         cut: (view, event) => {
           if (view.state.selection.empty) return false
           event.preventDefault()
@@ -609,9 +643,9 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
     if (commentFocusFrame !== undefined) cancelAnimationFrame(commentFocusFrame)
     if (saveTimer) clearTimeout(saveTimer)
     if (state.dirty) {
-      drafts.set(key(), { persisted: state.persisted, content: state.content, revision: state.revision })
-    } else {
-      drafts.delete(key())
+      drafts.set(key, { persisted: state.persisted, content: state.content, revision: state.revision })
+    } else if (state.revision) {
+      drafts.delete(key)
     }
     imageViews.clear()
     editor?.destroy()
@@ -620,6 +654,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
 
   return (
     <div class="markdown-editor relative flex min-h-full flex-col bg-background-base">
+      <links.Menu />
       <div class="markdown-editor-header">
         <div class="flex min-w-0 flex-1 items-center gap-2">
           <Icon name="edit" class="size-4 text-icon-weak" />
@@ -668,7 +703,7 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
       <div class="markdown-review-layout">
         <div class="markdown-document-workspace">
           <div class="markdown-document-page">
-            <div class="markdown-document-host" classList={{ invisible: state.loading || !state.ready }} ref={host} />
+            <div class="markdown-document-host" classList={{ invisible: state.loading || !!state.error || !state.ready }} ref={host} />
           </div>
         </div>
 
@@ -769,6 +804,12 @@ export function MarkdownEditor(props: { path: string; onReady?: VoidFunction }) 
         )}
       </Show>
 
+      <Show when={state.error}>
+        <div role="alert" class="absolute inset-0 flex items-center justify-center gap-2 bg-background-base text-text-weak">
+          {state.error}
+          <Button variant="ghost" onClick={() => void load()}>{language.t("markdownEditor.reload")}</Button>
+        </div>
+      </Show>
       <Show when={state.loading}>
         <div class="absolute inset-0 grid place-items-center bg-background-base/70 text-13-regular text-text-weak">
           {language.t("common.loading")}

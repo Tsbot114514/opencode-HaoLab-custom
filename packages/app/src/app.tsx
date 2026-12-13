@@ -347,7 +347,11 @@ export function AppInterface(props: {
       disableHealthCheck={props.disableHealthCheck}
       servers={props.servers}
     >
-      <ServerCache>
+      <ServerCache loading={
+        <div class="h-dvh w-screen flex items-center justify-center bg-background-base">
+          <BrandedSplash class="w-20 h-20 object-contain opacity-80 animate-pulse" />
+        </div>
+      }>
         {(displayCache) => (
           <ConnectionGate
             displayCache={displayCache}

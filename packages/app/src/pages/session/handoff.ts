@@ -1,4 +1,18 @@
 import type { SelectedLineRange } from "@/context/file"
+import type { ServerConnection } from "@/context/server"
+
+type Preview = { path: string; selection?: SelectedLineRange; reveal?: boolean }
+const previews = new WeakMap<ServerConnection.Any, { directory: string; target: Preview; at: number }>()
+
+export function handoffPreview(server: ServerConnection.Any, directory: string, target: Preview) {
+  previews.set(server, { directory, target, at: Date.now() })
+}
+
+export function takePreview(server: ServerConnection.Any, directory: string) {
+  const pending = previews.get(server)
+  previews.delete(server)
+  if (pending?.directory === directory && Date.now() - pending.at < 60_000) return pending.target
+}
 
 type HandoffSession = {
   prompt: string

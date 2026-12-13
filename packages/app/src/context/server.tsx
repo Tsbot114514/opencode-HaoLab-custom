@@ -237,6 +237,7 @@ export namespace ServerConnection {
 
 export const { use: useServer, provider: ServerProvider } = createSimpleContext({
   name: "Server",
+  gate: false,
   init: (props: {
     defaultServer: ServerConnection.Key
     disableHealthCheck?: boolean
@@ -311,6 +312,8 @@ export const { use: useServer, provider: ServerProvider } = createSimpleContext(
           .then((next) => {
             if (!alive) return
             setState("healthy", next)
+            // If the helper exited, status recreates the bridge and publishes its new loopback address.
+            if (!next && conn.type === "tunnel") return platform.remoteStatus?.().catch(() => undefined)
           })
           .finally(() => {
             busy = false
@@ -409,6 +412,14 @@ export const { use: useServer, provider: ServerProvider } = createSimpleContext(
 
     const current: Accessor<ServerConnection.Any | undefined> = createMemo(
       () => allServers().find((s) => ServerConnection.key(s) === state.active) ?? allServers()[0],
+      undefined,
+      {
+        equals: (a, b) => a === b || !!a && !!b && a.type === b.type &&
+          ServerConnection.key(a) === ServerConnection.key(b) && a.displayName === b.displayName &&
+          a.http.url === b.http.url && a.http.username === b.http.username && a.http.password === b.http.password &&
+          (a.type !== "http" || b.type === "http" && a.authToken === b.authToken) &&
+          (a.type !== "tunnel" || b.type === "tunnel" && a.cacheKey === b.cacheKey),
+      },
     )
     const origin = createMemo(() => {
       const conn = current()

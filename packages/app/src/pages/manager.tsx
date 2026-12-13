@@ -2,6 +2,8 @@ import type { Event, Message, Part, Session, SessionStatus, UserMessage } from "
 import { Button } from "@opencode-ai/ui/button"
 import { DataProvider } from "@opencode-ai/ui/context"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
+import { WorkspaceLink } from "@opencode-ai/ui/context/workspace-link"
+import { createMediaQuery } from "@solid-primitives/media"
 import { Dialog } from "@opencode-ai/ui/dialog"
 import { DockShellForm, DockTray } from "@opencode-ai/ui/dock-surface"
 import { Icon } from "@opencode-ai/ui/icon"
@@ -27,6 +29,8 @@ import { authTokenFromCredentials } from "@/utils/server"
 import { useCheckServerHealth } from "@/utils/server-health"
 import type { UpdateDownloadProgress } from "@/context/platform"
 import { compareMessages } from "@/utils/message-order"
+import { handoffPreview } from "./session/handoff"
+import { createWorkspaceActions } from "./session/workspace-actions"
 
 const managerSessionID = "ses_manager_agent"
 const managerTitle = "管理agent"
@@ -148,17 +152,22 @@ export default function ManagerPage() {
     (share) => QRCode.toDataURL(share, { errorCorrectionLevel: "M", margin: 2, width: 192 }),
   )
   let remotePolling = false
+  let remoteRevision = 0
 
   const applyRemoteStatus = async (status: RemoteStatus) => {
     setRemote({ status, loading: false })
     if (!remote.awaitingConnection || !status.online || !status.connection) return
-    if (!(await checkServerHealth(status.connection)).healthy) {
-      setRemote("error", "组网已上线，但暂时无法访问设备 A 的服务器。请确认两端处于同一组网且设备 A 已开启共享。")
+    const revision = remoteRevision
+    const { healthy } = await checkServerHealth(status.connection)
+    if (revision !== remoteRevision || !remote.awaitingConnection) return
+    if (!healthy) {
+      setRemote("error", "已保留配对，正在重试连接设备 A。请检查网络和 A 的共享状态，无需重新配对。")
       return
     }
     server.addTunnel({
       type: "tunnel",
       host: status.connection.host,
+      cacheKey: status.cacheKey,
       http: {
         url: status.connection.url,
         username: status.connection.username,
@@ -166,15 +175,16 @@ export default function ManagerPage() {
       },
       displayName: status.connection.host,
     })
-    setRemote({ awaitingConnection: false, message: `已连接 ${status.connection.host}。` })
+    setRemote({ awaitingConnection: false, error: "", message: `已连接 ${status.connection.host}。` })
   }
 
   const refreshRemote = async (manual = false) => {
     if (!platform.remoteStatus || remote.busy || remotePolling) return
     remotePolling = true
+    const revision = remoteRevision
     try {
       const status = await platform.remoteStatus()
-      if (remote.busy) return
+      if (remote.busy || revision !== remoteRevision) return
       if (manual || status.online) setRemote("error", "")
       await applyRemoteStatus(status)
     } catch (err) {
@@ -190,6 +200,7 @@ export default function ManagerPage() {
       setRemote("error", "请先粘贴设备 A 的配对文本。")
       return
     }
+    ++remoteRevision
     setRemote({ busy: true, error: "", message: "" })
     try {
       const status = await (action === "enable"
@@ -207,7 +218,7 @@ export default function ManagerPage() {
       }
       await applyRemoteStatus(status)
       if (action === "enable")
-        setRemote("message", status.online ? "本机共享已开启。" : "本机共享已开启，等待组网授权上线。")
+        setRemote("message", status.online ? "本机共享已开启。" : "本机共享已开启，正在连接组网。")
       if (action === "disable") setRemote("message", "已关闭本机远程控制。")
       if (action === "disconnect") setRemote("message", "已断开远程设备。")
     } catch (err) {
@@ -365,11 +376,9 @@ export default function ManagerPage() {
             : remote.status.online
               ? "组网已上线"
               : remote.status.authUrl
-                ? "等待首次授权"
-                : remote.status.autoJoin
-                  ? "正在使用 Auth Key 加入组网"
+                ? "需要组网授权"
                 : remote.status.enabled || remote.status.connection
-                  ? "正在获取授权链接"
+                  ? "正在恢复组网连接"
                   : "尚未加入组网"}
       </div>
       <Show when={remote.view === "share"}>
@@ -426,21 +435,27 @@ export default function ManagerPage() {
             class="w-full resize-y rounded-lg border border-v2-border-border-base bg-v2-background-bg-deep p-3 font-mono text-11-regular text-v2-text-text-base placeholder:text-v2-text-text-faint"
           />
           <div class="flex flex-wrap gap-2">
-            <Button
-              variant="primary"
-              size="small"
-              disabled={remote.busy || !remote.pairing.trim() || !!remote.status?.connection}
-              onClick={() => void changeRemote("connect")}
-            >
-              连接设备
-            </Button>
+            <Show when={remote.status?.connection} fallback={
+              <Button variant="primary" size="small" disabled={remote.busy || !remote.pairing.trim()} onClick={() => void changeRemote("connect")}>
+                连接设备
+              </Button>
+            }>
+              <Button variant="primary" size="small" disabled={remote.busy || remote.awaitingConnection}
+                onClick={() => {
+                  setRemote({ awaitingConnection: true, error: "", message: "" })
+                  void refreshRemote(true)
+                }}
+              >
+                {remote.awaitingConnection ? "正在连接…" : "连接已配对设备"}
+              </Button>
+            </Show>
             <Button
               variant="secondary"
               size="small"
               disabled={remote.busy || !remote.status?.connection}
               onClick={() => void changeRemote("disconnect")}
             >
-              断开连接
+              解除配对
             </Button>
           </div>
           <Show when={remote.status?.connection}>
@@ -561,7 +576,7 @@ export default function ManagerPage() {
           disabled={remote.busy}
           onClick={() => void refreshRemote(true)}
         >
-          刷新授权状态
+          刷新连接状态
         </Button>
       </Show>
     </div>
@@ -1010,13 +1025,44 @@ export default function ManagerPage() {
   }
 
   const [ready] = createResource(ensureSession)
+  const canPreview = createMediaQuery("(min-width: 768px)")
+  const preview = (target: Parameters<typeof handoffPreview>[2]) => {
+    const directory = session()?.directory
+    if (!server.current || !canPreview() || !directory) return
+    handoffPreview(server.current, directory, target)
+    navigate("/classic-manager")
+  }
+  const workspace = createWorkspaceActions({
+    get directory() { return canPreview() ? session()?.directory ?? "" : "" },
+    open: (path, selection) => preview({ path, selection }),
+    reveal: (path) => preview({ path, reveal: true }),
+  })
   const [proxyConfig, { refetch: refetchProxy }] = createResource(readProxy)
+  const [history, setHistory] = createStore({ cursor: "", loading: false })
+  const historyPage = async (before?: string) => {
+    const result = await sdk.client.session.messages({ sessionID: managerSessionID, limit: 20, before })
+    if (!result.data) throw new Error("管理会话加载失败")
+    setHistory("cursor", result.response.headers.get("x-next-cursor") ?? "")
+    return result.data
+  }
+  const older = async () => {
+    if (!history.cursor || history.loading) return
+    setHistory("loading", true)
+    try {
+      const page = await historyPage(history.cursor)
+      setMessages((current) => {
+        const ids = new Set(current.map((item) => item.info.id))
+        return [...page.filter((item) => !ids.has(item.info.id)), ...current]
+      })
+    } catch {
+      setError("无法读取更早的消息，请重试。")
+    } finally {
+      setHistory("loading", false)
+    }
+  }
   const [initialMessages] = createResource(
     () => ready(),
-    async () => {
-      const result = await sdk.client.session.messages({ sessionID: managerSessionID })
-      return result.data ?? []
-    },
+    () => historyPage(),
     { initialValue: [] as WithParts[] },
   )
   const [initialStatus] = createResource(
@@ -1299,13 +1345,21 @@ export default function ManagerPage() {
             }
           >
             <div class="mx-auto max-w-3xl min-h-full flex flex-col justify-end">
+              <Show when={history.cursor}>
+                <Button variant="ghost" disabled={history.loading} onClick={older}>
+                  {history.loading ? "正在加载…" : "加载更早的消息"}
+                </Button>
+              </Show>
               <Show
                 when={userMessages().length > 0}
                 fallback={
-                  <div class="text-center text-14-regular text-v2-text-text-muted pb-12">开始和管理 agent 对话。</div>
+                  <div class="text-center text-14-regular text-v2-text-text-muted pb-12">
+                    {history.cursor ? "请加载更早的消息以查看本轮对话。" : "开始和管理 agent 对话。"}
+                  </div>
                 }
               >
-                <DataProvider data={data()} directory="">
+                <WorkspaceLink.Provider value={workspace}>
+                <DataProvider data={data()} directory={workspace.directory}>
                   <div class="flex flex-col gap-12 items-start justify-start py-4">
                     <For each={userMessages()}>
                       {(message) => (
@@ -1324,6 +1378,7 @@ export default function ManagerPage() {
                     </For>
                   </div>
                 </DataProvider>
+                </WorkspaceLink.Provider>
               </Show>
             </div>
           </Show>
@@ -1498,10 +1553,7 @@ export default function ManagerPage() {
                 }
               >
                 <p class="mt-3 text-12-regular leading-5 text-v2-text-text-muted">
-                  {remote.status?.loginError ||
-                    (remote.status?.autoJoin
-                      ? "正在使用配对信息中的 Auth Key 加入组网，请稍候。"
-                      : "正在获取组网授权链接，稍后会自动重试。")}
+                  {remote.status?.loginError || "正在恢复网络连接，稍后会自动重试。只有出现授权链接时才需要登录。"}
                 </p>
               </Show>
               <Show when={remote.message}>

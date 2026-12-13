@@ -217,6 +217,7 @@ export const createDirSyncContext = (
   const optimistic = new Map<string, Map<string, OptimisticItem>>()
   const maxDirs = 30
   const seen = new Map<string, Set<string>>()
+  const weights = new Map<string, number>()
   let revision = 0
   const version = () => `${revision}:${projectSessionRevision(current()[0])}:${globalSync.recovery?.epoch() ?? 0}`
   const [meta, setMeta] = createStore({
@@ -285,6 +286,7 @@ export const createDirSyncContext = (
   const clearMeta = (directory: string, sessionIDs: string[]) => {
     if (sessionIDs.length === 0) return
     for (const sessionID of sessionIDs) {
+      weights.delete(sessionID)
       clearOptimistic(directory, sessionID)
       feedDeferred.delete(keyFor(directory, sessionID))
       globalSync.transcript?.deactivate(directory, sessionID)
@@ -323,6 +325,8 @@ export const createDirSyncContext = (
       seen: seenFor(directory),
       keep: sessionID,
       limit: SESSION_CACHE_LIMIT,
+      bytes: weights,
+      budget: 48 * 1024 * 1024,
     })
     evict(directory, setStore, stale)
   }
@@ -400,6 +404,15 @@ export const createDirSyncContext = (
         if (input.before && !before) return
         if (page.transcript) sendMobileCache({ type: "transcript", ...page.transcript })
         if (!page.local) {
+          // Account for individual strings without serializing entire pages again.
+          const size = page.part.reduce((total, row) => row.part.reduce((bytes, p) => {
+            if (p.type === "text" || p.type === "reasoning") return bytes + 2 * p.text.length
+            if (p.type === "tool" && p.state.status === "completed") return bytes + 2 * p.state.output.length
+            if (p.type === "file") return bytes + 2 * p.url.length
+            return bytes + 256
+          }, total + 512), 0)
+          const prior = weights.get(input.sessionID) ?? 0
+          weights.set(input.sessionID, input.before ? prior + size : Math.max(prior, size))
           const updated = getSession(input.sessionID)?.time.updated
           globalSync.transcript?.write(input.directory, input.sessionID, page, {
             before: input.before,
@@ -468,6 +481,7 @@ export const createDirSyncContext = (
             complete,
           })
         })
+        if (!page.local && !input.before) touch(input.directory, input.setStore, input.sessionID)
         return true
       })
       .finally(() => {
@@ -520,6 +534,11 @@ export const createDirSyncContext = (
               { throwOnError: false, signal: globalSync.recovery?.signal() })
         if (captured !== version() || !tracked(directory, sessionID)) return true
         if (!result.response) throw result.error ?? new Error("Transcript feed unavailable")
+        // Keep the cached transcript and cursor until the remote bridge recovers.
+        if ([502, 503, 504].includes(result.response.status)) {
+          setMeta("error", key, `Transcript feed unavailable (${result.response.status})`)
+          return true
+        }
         const supported = result.response.headers.get("x-opencode-transcript-feed") === "1"
         if (!supported && result.response.status === 404) {
           cache.setFeedCapability(false)
@@ -659,6 +678,7 @@ export const createDirSyncContext = (
     },
     session: {
       get: getSession,
+      tracked: (sessionID: string) => tracked(directory, sessionID),
       error: (sessionID: string) => meta.error[keyFor(directory, sessionID)],
       deactivate() { for (const id of seen.get(directory) ?? []) globalSync.transcript?.deactivate(directory, id) },
       refresh() {

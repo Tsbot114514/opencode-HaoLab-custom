@@ -1,10 +1,12 @@
 // @refresh reload
+import { webLink } from "@opencode-ai/ui/markdown-link"
 
 import {
   ACCEPTED_FILE_EXTENSIONS,
   ACCEPTED_FILE_TYPES,
   AppBaseProviders,
   AppInterface,
+  checkServerHealth,
   handleNotificationClick,
   loadLocaleDict,
   normalizeLocale,
@@ -24,6 +26,7 @@ import { initI18n, t } from "./i18n"
 import { resetZoom, setPinchZoomEnabled, webviewZoom, zoomIn, zoomOut } from "./webview-zoom"
 import "./styles.css"
 import { useTheme } from "@opencode-ai/ui/theme"
+import { responseRoute } from "../response-route"
 
 const root = document.getElementById("root")
 const haolabBranding = import.meta.env.OPENCODE_BRANDING === "haolab"
@@ -78,7 +81,7 @@ const listenForDeepLinks = () => {
 }
 
 const createPlatform = (
-  onRemoteChange: (status: Awaited<ReturnType<typeof window.api.remoteStatus>>, refetch: boolean) => void,
+  onRemoteChange: (status: Awaited<ReturnType<typeof window.api.remoteStatus>>) => void,
 ): Platform => {
   const os = (() => {
     const ua = navigator.userAgent
@@ -153,12 +156,9 @@ const createPlatform = (
     }
   })()
 
-  const updateRemote = async (
-    request: Promise<Awaited<ReturnType<typeof window.api.remoteStatus>>>,
-    refetch = true,
-  ) => {
+  const updateRemote = async (request: Promise<Awaited<ReturnType<typeof window.api.remoteStatus>>>) => {
     const status = await request
-    onRemoteChange(status, refetch)
+    onRemoteChange(status)
     return status
   }
 
@@ -198,6 +198,8 @@ const createPlatform = (
     openLink(url: string) {
       return window.api.openLink(url)
     },
+    workspaceFileAction: (input) => window.api.workspaceFileAction(input),
+    openDownloadedFile: (input) => window.api.openDownloadedFile(input),
     async openPath(path: string, app?: string) {
       if (os === "windows") {
         const resolvedApp = app ? await window.api.resolveAppPath(app).catch(() => null) : null
@@ -283,9 +285,9 @@ const createPlatform = (
       await window.api.setDefaultServerUrl(url)
     },
 
-    remoteStatus: () => updateRemote(window.api.remoteStatus(), false),
+    remoteStatus: () => updateRemote(window.api.remoteStatus()),
     remoteEnable: () => updateRemote(window.api.remoteEnable()),
-    remoteSetAuthKey: (authKey) => updateRemote(window.api.remoteSetAuthKey(authKey), false),
+    remoteSetAuthKey: (authKey) => updateRemote(window.api.remoteSetAuthKey(authKey)),
     remoteDisable: () => updateRemote(window.api.remoteDisable()),
     remoteConnect: (share) => updateRemote(window.api.remoteConnect(share)),
     remoteDisconnect: () => updateRemote(window.api.remoteDisconnect()),
@@ -354,13 +356,9 @@ window.api.onMenuCommand((id) => {
 listenForDeepLinks()
 
 render(() => {
-  const [remote, { mutate: mutateRemote, refetch: refetchRemote }] = createResource(() =>
-    window.api.remoteStatus().catch(() => null),
-  )
-  const platform = createPlatform((status, refetch) => {
-    mutateRemote(status)
-    if (refetch) void refetchRemote()
-  })
+  const initialRemote = window.api.remoteStatus().catch(() => null)
+  const [remote, { mutate: mutateRemote }] = createResource(() => initialRemote)
+  const platform = createPlatform(mutateRemote)
   const [windowConfig] = createResource(() => window.api.getWindowConfig().catch(() => ({ updaterEnabled: false })))
   const loadLocale = async () => {
     const current = await platform.storage?.("opencode.global.dat").getItem("language")
@@ -380,7 +378,14 @@ render(() => {
   const [sidecar] = createResource(() => window.api.awaitInitialization(() => undefined))
 
   const [defaultServer] = createResource(() =>
-    platform.getDefaultServer?.().then((url) => {
+    platform.getDefaultServer?.().then(async (url) => {
+      if (url?.startsWith("tunnel:")) {
+        // A listening local bridge does not guarantee that the peer is reachable.
+        const connection = (await initialRemote)?.connection
+        if (!connection || url !== `tunnel:${connection.host}`) return ServerConnection.Key.make("sidecar")
+        const health = await checkServerHealth(connection, globalThis.fetch, { timeoutMs: 3000 })
+        if (!health.healthy) return ServerConnection.Key.make("sidecar")
+      }
       if (url) return ServerConnection.Key.make(url)
     }),
   )
@@ -399,14 +404,15 @@ render(() => {
         password: data.password ?? undefined,
       },
     }
-    const connection = remote()?.connection
+    const status = remote.state === "pending" ? undefined : remote.latest
+    const connection = status?.connection
     if (!connection) return [server]
     return [
       server,
       {
         type: "tunnel",
         host: connection.host,
-        cacheKey: remote()?.cacheKey,
+        cacheKey: status?.cacheKey,
         displayName: connection.host,
         http: { url: connection.url, username: connection.username, password: connection.password },
       } satisfies ServerConnection.Tunnel,
@@ -415,17 +421,17 @@ render(() => {
 
   const startupServer = () => {
     const preferred = defaultServer.latest
-    if (preferred?.startsWith("tunnel:") && (preferred !== `tunnel:${remote()?.connection?.host}` || !remote()?.online))
+    if (preferred?.startsWith("tunnel:") && preferred !== `tunnel:${remote.latest?.connection?.host}`)
       return ServerConnection.Key.make("sidecar")
     return preferred ?? ServerConnection.Key.make("sidecar")
   }
 
   function handleClick(e: MouseEvent) {
-    const link = (e.target as HTMLElement).closest("a.external-link") as HTMLAnchorElement | null
-    if (link?.href) {
-      e.preventDefault()
-      void Promise.resolve(platform.openLink(link.href)).catch(() => undefined)
-    }
+    const link = e.target instanceof Element && e.target.closest("a.external-link")
+    if (!link || e.defaultPrevented) return
+    e.preventDefault()
+    const href = link.getAttribute("href")
+    if (href && webLink(href)) void Promise.resolve(platform.openLink(href)).catch(() => undefined)
   }
 
   function Inner() {
@@ -448,7 +454,24 @@ render(() => {
 
   onMount(() => {
     document.addEventListener("click", handleClick)
+    // Never forward raw URLs, query strings, or response bodies to diagnostic logs.
+    const memory = () => {
+      const heap = (performance as Performance & { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory
+      if (heap) console.info(`[haolab-memory] heap ${heap.usedJSHeapSize} ${heap.jsHeapSizeLimit}`)
+    }
+    const timer = window.setInterval(memory, 30_000)
+    const observer = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries() as PerformanceResourceTiming[]) {
+        if (entry.decodedBodySize < 2 * 1024 * 1024) continue
+        const route = responseRoute(entry.name)
+        console.info(`[haolab-memory] ${route} ${entry.decodedBodySize} ${entry.encodedBodySize}`)
+        memory()
+      }
+    })
+    observer.observe({ type: "resource", buffered: true })
     onCleanup(() => {
+      observer.disconnect()
+      window.clearInterval(timer)
       document.removeEventListener("click", handleClick)
     })
   })
@@ -460,7 +483,7 @@ render(() => {
           when={
             !defaultServer.loading &&
             !sidecar.loading &&
-            !remote.loading &&
+            (!defaultServer.latest?.startsWith("tunnel:") || remote.state !== "pending") &&
             !windowConfig.loading &&
             !windowCount.loading &&
             !locale.loading

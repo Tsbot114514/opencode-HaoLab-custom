@@ -71,6 +71,9 @@ export const layer = Layer.effect(
       if (!rev) return session
 
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track())
+      if (!rev.snapshot && patches.some((patch) => patch.files.length)) {
+        return yield* Effect.die(new Error("Cannot revert files without a backup of the current workspace"))
+      }
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
       yield* snap.revert(patches)
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)

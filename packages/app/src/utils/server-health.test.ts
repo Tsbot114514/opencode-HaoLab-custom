@@ -13,6 +13,11 @@ function abortFromInput(input: RequestInfo | URL, init?: RequestInit) {
 }
 
 describe("checkServerHealth", () => {
+  test("a listening bridge with an unreachable peer is unhealthy", async () => {
+    const fetch = (async () => new Response("remote unavailable", { status: 502 })) as unknown as typeof globalThis.fetch
+    expect((await checkServerHealth(server, fetch)).healthy).toBe(false)
+  })
+
   test("returns healthy response with version", async () => {
     const fetch = (async () =>
       new Response(JSON.stringify({ healthy: true, version: "1.2.3" }), {

@@ -65,6 +65,15 @@ const api: ElectronAPI = {
   saveFilePicker: (opts) => ipcRenderer.invoke("save-file-picker", opts),
   openLink: (url) => ipcRenderer.invoke("open-link", url),
   openPath: (path, app) => ipcRenderer.invoke("open-path", path, app),
+  workspaceFileAction: (input) => ipcRenderer.invoke("workspace-file-action", input),
+  openDownloadedFile: async ({ name, bytes }) => {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > 16 * 1024 * 1024)
+      throw new Error("Expected a download of at most 16 MiB")
+    return ipcRenderer.invoke("open-downloaded-file", {
+      name,
+      bytes: bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice(),
+    })
+  },
   readClipboardImage: () => ipcRenderer.invoke("read-clipboard-image"),
   showNotification: (title, body) => ipcRenderer.send("show-notification", title, body),
   getWindowFocused: () => ipcRenderer.invoke("get-window-focused"),

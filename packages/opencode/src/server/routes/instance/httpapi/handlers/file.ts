@@ -1,15 +1,31 @@
 import * as InstanceState from "@/effect/instance-state"
 import { File } from "@/file"
 import { Ripgrep } from "@/file/ripgrep"
-import { Effect } from "effect"
+import { Transfer } from "@/file/transfer"
+import { ServerAuth } from "@/server/auth"
+import { AppFileSystem } from "@opencode-ai/core/filesystem"
+import { Effect, Layer } from "effect"
+import { HttpServerResponse } from "effect/unstable/http"
+import path from "node:path"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
-import { ConflictError } from "../errors"
+import { ConflictError, ForbiddenError, InvalidRequestError, notFound } from "../errors"
 
 export const fileHandlers = HttpApiBuilder.group(InstanceHttpApi, "file", (handlers) =>
   Effect.gen(function* () {
     const svc = yield* File.Service
     const ripgrep = yield* Ripgrep.Service
+    const fs = yield* AppFileSystem.Service
+    const auth = yield* ServerAuth.Config
+
+    const project = Effect.fn("FileHttpApi.project")(function* (directory: string) {
+      const ctx = yield* InstanceState.context
+      if (!ServerAuth.required(auth)) return yield* new ForbiddenError({ message: "Server password required" })
+      if (!path.isAbsolute(directory) || path.resolve(directory) !== path.resolve(ctx.directory)) {
+        return yield* new ForbiddenError({ message: "Select a project directory" })
+      }
+      return ctx.directory
+    })
 
     const findText = Effect.fn("FileHttpApi.findText")(function* (ctx: { query: { pattern: string } }) {
       return (yield* ripgrep
@@ -34,10 +50,6 @@ export const fileHandlers = HttpApiBuilder.group(InstanceHttpApi, "file", (handl
 
     const list = Effect.fn("FileHttpApi.list")(function* (ctx: { query: { path: string } }) {
       return yield* svc.list(ctx.query.path)
-    })
-
-    const content = Effect.fn("FileHttpApi.content")(function* (ctx: { query: { path: string } }) {
-      return yield* svc.read(ctx.query.path)
     })
 
     const editable = Effect.fn("FileHttpApi.editable")(function* (ctx: { query: { path: string } }) {
@@ -65,9 +77,48 @@ export const fileHandlers = HttpApiBuilder.group(InstanceHttpApi, "file", (handl
       .handle("findFile", findFile)
       .handle("findSymbol", findSymbol)
       .handle("list", list)
-      .handle("content", content)
+      .handle("content", ({ query, request }) =>
+        Effect.gen(function* () {
+          const result = yield* svc.read(query.path)
+          // SDK callers historically receive empty content for missing files.
+          if (!result.content && request.headers["x-opencode-preview"] === "true") {
+            const full = path.join((yield* InstanceState.context).directory, query.path)
+            if (!(yield* fs.isFile(full))) return yield* notFound("File not found")
+          }
+          return result
+        }),
+      )
+      .handleRaw("upload", ({ query, request }) =>
+        Effect.gen(function* () {
+          const directory = yield* project(query.directory)
+          if (request.headers["content-type"] !== "application/octet-stream") {
+            return yield* new InvalidRequestError({ message: "Expected binary upload" })
+          }
+          yield* Transfer.upload(directory, query.path, query.size, request.stream).pipe(
+            Effect.mapError(({ message, conflict }) =>
+              conflict ? new ConflictError({ message }) : new InvalidRequestError({ message }),
+            ),
+          )
+        }),
+      )
+      .handle("download", ({ query }) =>
+        Effect.gen(function* () {
+          const directory = yield* project(query.directory)
+          const bytes = yield* Transfer.download(directory, query.path).pipe(
+            Effect.mapError(({ message }) => new InvalidRequestError({ message })),
+          )
+          return HttpServerResponse.uint8Array(bytes, {
+            contentType: "application/octet-stream",
+            headers: {
+              "content-disposition": "attachment",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            },
+          })
+        }),
+      )
       .handle("editable", editable)
       .handle("write", write)
       .handle("status", status)
   }),
-)
+).pipe(Layer.provide(ServerAuth.Config.defaultLayer))

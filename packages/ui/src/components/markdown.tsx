@@ -3,7 +3,10 @@ import { useI18n } from "../context/i18n"
 import DOMPurify from "dompurify"
 import morphdom from "morphdom"
 import { checksum } from "@opencode-ai/core/util/encode"
-import { ComponentProps, createEffect, createResource, createSignal, onCleanup, splitProps } from "solid-js"
+import { Popover } from "@kobalte/core/popover"
+import { ComponentProps, createEffect, createResource, createSignal, onCleanup, Show, splitProps, useContext } from "solid-js"
+import { WorkspaceLink, type WorkspaceLinkActions } from "../context/workspace-link"
+import { decorateInlinePaths, decorateWorkspaceLinks, webLink, workspaceActions, workspaceTarget } from "./markdown-link"
 import { isServer } from "solid-js/web"
 import { stream } from "./markdown-stream"
 
@@ -18,6 +21,7 @@ const cache = new Map<string, Entry>()
 if (typeof window !== "undefined" && DOMPurify.isSupported) {
   DOMPurify.addHook("afterSanitizeAttributes", (node: Element) => {
     if (!(node instanceof HTMLAnchorElement)) return
+    if (!webLink(node.getAttribute("href") ?? "")) node.removeAttribute("href")
     if (node.target !== "_blank") return
 
     const rel = node.getAttribute("rel") ?? ""
@@ -150,20 +154,7 @@ function markCodeLinks(root: HTMLDivElement) {
   const codeNodes = Array.from(root.querySelectorAll(":not(pre) > code"))
   for (const code of codeNodes) {
     const href = codeUrl(code.textContent ?? "")
-    const parentLink =
-      code.parentElement instanceof HTMLAnchorElement && code.parentElement.classList.contains("external-link")
-        ? code.parentElement
-        : null
-
-    if (!href) {
-      if (parentLink) parentLink.replaceWith(code)
-      continue
-    }
-
-    if (parentLink) {
-      parentLink.href = href
-      continue
-    }
+    if (!href || code.closest("a, [data-workspace-href]")) continue
 
     const link = document.createElement("a")
     link.href = href
@@ -238,16 +229,134 @@ function touch(key: string, value: Entry) {
   cache.delete(first)
 }
 
+type Link = NonNullable<ReturnType<typeof workspaceTarget>> & { anchor: HTMLElement; focus: HTMLElement }
+
+export function createWorkspaceLinkMenu(base?: () => string) {
+  const workspace = useContext(WorkspaceLink)
+  const [menu, setMenu] = createSignal<Link>()
+  let pending: AbortController | undefined
+  const close = () => {
+    pending?.abort()
+    pending = undefined
+    setMenu(undefined)
+  }
+  onCleanup(close)
+
+  const click = (event: MouseEvent, anchor: HTMLElement, href: string, focus = anchor, verify = false) => {
+    if (!workspace || webLink(href)) return false
+    const file = workspaceTarget(workspace.directory, href, base?.() ?? workspace.base)
+    if (!file || (verify && !workspace.exists)) return false
+    event.preventDefault()
+    const toggle = menu()?.anchor !== anchor
+    close()
+    const activate = () => {
+      if (!anchor.isConnected) return
+      if (event.ctrlKey || event.metaKey) return workspaceActions(workspace, file).open?.()
+      if (event.shiftKey) return workspaceActions(workspace, file).external?.()
+      if (toggle) setMenu({ anchor, focus, ...file })
+    }
+    if (!verify) {
+      activate()
+      return true
+    }
+    pending = new AbortController()
+    const signal = pending.signal
+    document.addEventListener("pointerdown", close, { capture: true, signal })
+    document.addEventListener("keydown", close, { capture: true, signal })
+    void workspace.exists!(file.path).catch(() => false).then((exists) => {
+      if (signal.aborted) return
+      close()
+      if (exists) activate()
+    })
+    return true
+  }
+
+  const Menu = () => (
+    <Show when={workspace && menu()} keyed>
+      {(link) => <WorkspaceMenu link={link} workspace={workspace!} close={close} />}
+    </Show>
+  )
+  return { workspace, click, close, Menu }
+}
+
+function WorkspaceMenu(props: { link: Link; workspace: WorkspaceLinkActions; close(): void }) {
+  const link = props.link
+  const actions = () => workspaceActions(props.workspace, link)
+  const select = (action?: () => void) => {
+    props.close()
+    link.focus.focus({ preventScroll: true })
+    action?.()
+  }
+  if (link.anchor instanceof HTMLButtonElement) {
+    link.anchor.setAttribute("aria-expanded", "true")
+    onCleanup(() => link.anchor.setAttribute("aria-expanded", "false"))
+  }
+
+  return (
+    <Popover
+      open
+      modal={false}
+      anchorRef={() => link.anchor}
+      placement="bottom-start"
+      gutter={4}
+      onOpenChange={(open) => !open && props.close()}
+    >
+      <Popover.Portal>
+        <Popover.Content
+          data-component="workspace-link-menu"
+          aria-label={link.path}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            select()
+          }}
+          onInteractOutside={(event) => {
+            if (event.target instanceof Node && link.anchor.contains(event.target)) event.preventDefault()
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+            event.preventDefault()
+            const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"))
+            const index = items.findIndex((item) => item === document.activeElement)
+            items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus()
+          }}
+        >
+          <header>
+            <strong>{link.path.split("/").at(-1)}</strong>
+            <small>{props.workspace.directory.replaceAll("\\", "/").replace(/\/+$/, "")}/{link.path}</small>
+          </header>
+          <button type="button" disabled={!actions().open} onClick={() => select(actions().open)}>
+            在 HaoLabCode 中打开
+          </button>
+          <button type="button" disabled={!actions().external} onClick={() => select(actions().external)}>
+            {props.workspace.remote ? "下载并使用本机默认应用打开" : "使用默认应用打开"}
+            <Show when={props.workspace.remote}>
+              <small>对本地副本的修改不会同步到远程文件</small>
+            </Show>
+          </button>
+          <button type="button" disabled={!actions().reveal} onClick={() => select(actions().reveal)}>
+            {props.workspace.remote ? "在远程文件树中定位" : "打开所在文件夹"}
+          </button>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover>
+  )
+}
+
 export function Markdown(
   props: ComponentProps<"div"> & {
     text: string
     cacheKey?: string
     streaming?: boolean
+    workspaceLinks?: boolean
     class?: string
     classList?: Record<string, boolean>
   },
 ) {
-  const [local, others] = splitProps(props, ["text", "cacheKey", "streaming", "class", "classList"])
+  const [local, others] = splitProps(props, ["text", "cacheKey", "streaming", "workspaceLinks", "class", "classList"])
+  const links = createWorkspaceLinkMenu()
+  const workspace = links.workspace
   const marked = useMarked()
   const i18n = useI18n()
   const [root, setRoot] = createSignal<HTMLDivElement>()
@@ -307,6 +416,10 @@ export function Markdown(
     const temp = document.createElement("div")
     temp.innerHTML = content
     decorate(temp, labels)
+    if (local.workspaceLinks && workspace) {
+      decorateWorkspaceLinks(temp, workspace.directory, workspace.base)
+      onCleanup(links.close)
+    }
 
     morphdom(container, temp, {
       childrenOnly: true,
@@ -325,6 +438,11 @@ export function Markdown(
       },
     })
 
+    if (local.workspaceLinks && workspace && !local.streaming) {
+      const cancel = decorateInlinePaths(container, workspace)
+      if (cancel) onCleanup(cancel)
+    }
+
     if (!copyCleanup)
       copyCleanup = setupCodeCopy(container, () => ({
         copy: i18n.t("ui.message.copy"),
@@ -337,14 +455,22 @@ export function Markdown(
   })
 
   return (
-    <div
-      data-component="markdown"
-      classList={{
-        ...local.classList,
-        [local.class ?? ""]: !!local.class,
-      }}
-      ref={setRoot}
-      {...others}
-    />
+    <>
+      <div
+        data-component="markdown"
+        onClick={(event) => {
+          if (!local.workspaceLinks || !(event.target instanceof Element)) return
+          const button = event.target.closest<HTMLButtonElement>("button[data-workspace-href]")
+          if (button) links.click(event, button, button.dataset.workspaceHref!)
+        }}
+        classList={{
+          ...local.classList,
+          [local.class ?? ""]: !!local.class,
+        }}
+        ref={setRoot}
+        {...others}
+      />
+      <links.Menu />
+    </>
   )
 }

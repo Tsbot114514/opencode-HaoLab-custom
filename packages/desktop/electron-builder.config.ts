@@ -125,6 +125,7 @@ const getBase = (): Configuration => ({
     extraResources: [{ from: "remote-helper/bin/linux-${arch}/", to: "remote-helper/linux/" }],
     icon: `resources/icons`,
     category: "Development",
+    maintainer: branding === "haolab" ? "HaoLab" : undefined,
     target: ["AppImage", "deb", "rpm"],
   },
 })

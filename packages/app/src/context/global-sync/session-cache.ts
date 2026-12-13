@@ -49,14 +49,19 @@ export function pickSessionCacheEvictions(input: {
   keep: string
   limit: number
   preserve?: Iterable<string>
+  bytes?: ReadonlyMap<string, number>
+  budget?: number
 }) {
   const stale: string[] = []
   const keep = new Set([input.keep, ...Array.from(input.preserve ?? [])])
   if (input.seen.has(input.keep)) input.seen.delete(input.keep)
   input.seen.add(input.keep)
+  let total = 0
+  for (const id of input.seen) total += input.bytes?.get(id) ?? 0
   for (const id of input.seen) {
-    if (input.seen.size - stale.length <= input.limit) break
+    if (input.seen.size - stale.length <= input.limit && total <= (input.budget ?? Infinity)) break
     if (keep.has(id)) continue
+    total -= input.bytes?.get(id) ?? 0
     stale.push(id)
   }
   for (const id of stale) {

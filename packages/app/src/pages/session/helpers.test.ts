@@ -11,6 +11,24 @@ import {
 } from "./helpers"
 
 describe("createOpenReviewFile", () => {
+  test("a late read cannot reactivate the previous document", async () => {
+    const first = Promise.withResolvers<void>()
+    const active: string[] = []
+    const open = createOpenReviewFile({
+      showAllFiles: () => {},
+      tabForPath: (path) => `file://${path}`,
+      openTab: () => {},
+      setActive: (tab) => active.push(tab),
+      loadFile: (path) => path === "a.md" ? first.promise : Promise.resolve(),
+    })
+    open("a.md")
+    open("b.md")
+    expect(active.at(-1)).toBe("file://b.md")
+    first.resolve()
+    await first.promise
+    expect(active).toEqual(["file://a.md", "file://b.md"])
+  })
+
   test("opens and loads selected review file", () => {
     const calls: string[] = []
     const openReviewFile = createOpenReviewFile({

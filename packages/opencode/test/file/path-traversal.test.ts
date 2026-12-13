@@ -6,7 +6,7 @@ import { Filesystem } from "@/util/filesystem"
 import { File } from "../../src/file"
 import { InstanceState } from "../../src/effect/instance-state"
 import { containsPath } from "../../src/project/instance-context"
-import { TestInstance } from "../fixture/fixture"
+import { TestInstance, tmpdir } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(File.defaultLayer)
@@ -62,6 +62,22 @@ describe("Filesystem.contains", () => {
  * This is a SEPARATE code path from ReadTool, which has its own checks.
  */
 describe("File.read path traversal protection", () => {
+  it.instance("rejects document access through directory links outside the workspace", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const outside = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (tmp) =>
+        Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => fs.writeFile(path.join(outside.path, "slides.pptx"), "outside"))
+      yield* Effect.promise(() => fs.symlink(outside.path, path.join(directory, "linked"), "junction"))
+      yield* expectAccessDenied(read("linked/slides.pptx"))
+      yield* expectAccessDenied(read("linked/slides.md"))
+      yield* expectAccessDenied(list("linked"))
+      yield* expectAccessDenied(File.use.readEditable("linked/slides.md"))
+      yield* expectAccessDenied(File.use.writeEditable({ path: "linked/new/file.md", content: "test", expectedRevision: "" }))
+    }),
+  )
+
   it.instance("rejects ../ traversal attempting to read /etc/passwd", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
