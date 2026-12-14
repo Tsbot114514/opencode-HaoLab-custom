@@ -38,8 +38,10 @@ const Cursor = Schema.Struct({
   ),
 })
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Cursor))
-const info = Schema.decodeUnknownSync(MessageV2.Info)
-const part = Schema.decodeUnknownSync(MessageV2.Part)
+const decodeInfo = Schema.decodeUnknownSync(MessageV2.Info)
+const decodePart = Schema.decodeUnknownSync(MessageV2.Part)
+const info = (row: typeof MessageTable.$inferSelect) => decodeInfo(MessageV2.infoFromRow(row))
+const part = (row: typeof PartTable.$inferSelect) => decodePart(MessageV2.partFromRow(row))
 
 export const rawLimit = 2048
 export const byteTarget = 256 * 1024
@@ -93,10 +95,8 @@ export function snapshot(scope: Scope, input: { limit: number }) {
     return {
       session: Session.fromRow(session),
       items: selected.reverse().map((row) => ({
-        info: info({ ...row.data, id: row.id, sessionID: row.session_id }),
-        parts: parts
-          .filter((item) => item.message_id === row.id)
-          .map((item) => part({ ...item.data, id: item.id, messageID: item.message_id, sessionID: item.session_id })),
+        info: info(row),
+        parts: parts.filter((item) => item.message_id === row.id).map(part),
       })),
       cursor: encode(scope, position, position.seq),
       generation: SessionTranscript.generation(position),
@@ -246,7 +246,7 @@ function hydrate(
     return {
       seq: latest,
       type: "message.upsert",
-      info: info({ ...message.data, id: message.id, sessionID: message.session_id }),
+      info: info(message),
     }
   }
   if (!row.part_id) throw new Error("Transcript part ID missing")
@@ -287,8 +287,8 @@ function hydrate(
   return {
     seq: Math.max(latest, owner),
     type: "part.upsert",
-    info: info({ ...message.data, id: message.id, sessionID: message.session_id }),
-    part: part({ ...current.data, id: current.id, messageID: current.message_id, sessionID: current.session_id }),
+    info: info(message),
+    part: part(current),
   }
 }
 

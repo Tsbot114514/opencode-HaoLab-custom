@@ -600,20 +600,26 @@ export const cursor = {
   },
 }
 
-const info = (row: typeof MessageTable.$inferSelect) =>
-  ({
-    ...row.data,
-    id: row.id,
-    sessionID: row.session_id,
-  }) as Info
+// Normalize legacy fields on read without changing stored JSON or input schemas.
+export function infoFromRow(row: typeof MessageTable.$inferSelect): Info {
+  const value = { ...row.data, id: row.id, sessionID: row.session_id }
+  if (value.role === "assistant") {
+    if (!Object.hasOwn(value, "agent") && typeof value.mode === "string") value.agent = value.mode
+    if (value.time?.completed === null) {
+      value.time = { ...value.time }
+      delete value.time.completed
+    }
+  }
+  return value
+}
 
-const part = (row: typeof PartTable.$inferSelect) =>
-  ({
-    ...row.data,
-    id: row.id,
-    sessionID: row.session_id,
-    messageID: row.message_id,
-  }) as Part
+export function partFromRow(row: typeof PartTable.$inferSelect): Part {
+  const value = { ...row.data, id: row.id, sessionID: row.session_id, messageID: row.message_id }
+  if ((value.type === "text" || value.type === "reasoning") && value.metadata === null) delete value.metadata
+  if (value.type === "tool" && value.state?.status === "completed" && value.state.metadata == null)
+    value.state = { ...value.state, metadata: {} }
+  return value
+}
 
 const older = (row: Cursor) =>
   or(lt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), lt(MessageTable.id, row.id)))
@@ -631,7 +637,7 @@ function hydrate(rows: (typeof MessageTable.$inferSelect)[]) {
         .all(),
     )
     for (const row of partRows) {
-      const next = part(row)
+      const next = partFromRow(row)
       const list = partByMessage.get(row.message_id)
       if (list) list.push(next)
       else partByMessage.set(row.message_id, [next])
@@ -639,7 +645,7 @@ function hydrate(rows: (typeof MessageTable.$inferSelect)[]) {
   }
 
   return rows.map((row) => ({
-    info: info(row),
+    info: infoFromRow(row),
     parts: partByMessage.get(row.id) ?? [],
   }))
 }
@@ -1036,15 +1042,7 @@ export function parts(message_id: MessageID) {
   const rows = Database.use((db) =>
     db.select().from(PartTable).where(eq(PartTable.message_id, message_id)).orderBy(PartTable.id).all(),
   )
-  return rows.map(
-    (row) =>
-      ({
-        ...row.data,
-        id: row.id,
-        sessionID: row.session_id,
-        messageID: row.message_id,
-      }) as Part,
-  )
+  return rows.map(partFromRow)
 }
 
 export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
@@ -1057,7 +1055,7 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   )
   if (!row) return yield* new NotFoundError({ message: `Message not found: ${input.messageID}` })
   return {
-    info: info(row),
+    info: infoFromRow(row),
     parts: parts(input.messageID),
   }
 })

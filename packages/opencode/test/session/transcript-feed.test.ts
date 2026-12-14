@@ -623,6 +623,69 @@ describe("durable transcript feed", () => {
     }),
   )
 
+  it.instance("reads legacy assistant and tool rows consistently without rewriting history", () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const start = snapshot(f.scope)
+      const id = MessageID.ascending()
+      const data = JSON.stringify({
+        role: "assistant",
+        time: { created: 200, completed: null },
+        parentID: f.info.id,
+        providerID: "test",
+        modelID: "test",
+        mode: "build",
+        path: { cwd: "/", root: "/" },
+        cost: 0,
+        tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+      const state = {
+        status: "completed" as const,
+        input: {},
+        title: "result",
+        output: "ok",
+        time: { start: 1, end: 2 },
+      }
+      const parts = [
+        { type: "text", text: "answer", metadata: null },
+        { type: "reasoning", text: "reasoning", time: { start: 1, end: 2 }, metadata: null },
+        { type: "tool", tool: "test", callID: "one", state },
+        { type: "tool", tool: "test", callID: "two", state: { ...state, metadata: null } },
+      ]
+      // Imported rows predate the current write schema, but still pass through the journal triggers.
+      Database.use((db) => {
+        db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+          VALUES (${id},${f.session.id},200,200,${data})`)
+        for (const part of parts)
+          db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+            VALUES (${PartID.ascending()},${id},${f.session.id},200,200,${JSON.stringify(part)})`)
+      })
+
+      const page = snapshot(f.scope, 1)
+      const message = page.items[0]
+      expect(message.info).toMatchObject({ id, agent: "build", mode: "build" })
+      expect(message.info.time).toEqual({ created: 200 })
+      expect(message.parts).toHaveLength(4)
+      for (const part of message.parts) {
+        if (part.type === "tool") expect(part.state).toEqual({ ...state, metadata: {} })
+        else expect(part).not.toHaveProperty("metadata")
+      }
+      const delta = changes(f.scope, start.cursor)
+      expect(delta.cursor).toBe(page.cursor)
+      expect(delta.changes).toMatchObject([
+        { type: "message.upsert", info: message.info },
+        ...message.parts.map((part) => ({ type: "part.upsert", info: message.info, part })),
+      ])
+      const history = yield* MessageV2.page({ sessionID: f.session.id, limit: 1 })
+      expect(page.items).toEqual(history.items)
+      expect(message).toEqual(yield* MessageV2.get({ sessionID: f.session.id, messageID: id }))
+      expect(changes(f.scope, page.cursor).changes).toEqual([])
+      expect(Database.use((db) => db.get<{ data: string }>(sql`SELECT data FROM message WHERE id=${id}`)?.data)).toBe(
+        data,
+      )
+    }),
+  )
+
   it.instance("captures raw inserts and part reparenting without stranding the old key", () =>
     Effect.gen(function* () {
       const f = yield* setup()
